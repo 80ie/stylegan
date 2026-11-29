@@ -1,0 +1,36 @@
+# Curation config for mb_covers.py. Genre names must match MusicBrainz genres
+# exactly; `mb_covers.py genres INDEX` lists them with counts.
+
+primary_types = ["Album", "EP", "Single"]
+exclude_secondary = ["Compilation", "Live", "Soundtrack", "DJ-mix", "Mixtape/Street",
+                     "Remix", "Demo", "Interview", "Audiobook", "Audio drama", "Spokenword"]
+# years = [1960, 2026]
+# Release groups carrying any of these genres are dropped entirely.
+exclude_genres = ["christmas music", "children's music"]
+
+max_per_artist = 5  # stops huge discographies with near-identical sleeves dominating
+seed = 0
+
+# Saved images: center-cropped squares of `size` px. Covers smaller than
+# `min_side` or further than `max_aspect` from square are skipped.
+size = 512
+min_side = 500
+max_aspect = 1.1
+
+# Genre -> max covers to keep (-1 = no cap). A release group counts toward its most-voted listed genre.
+[genres]
+"shoegaze" = 2000
+"dream pop" = 2000
+"black metal" = 2000
+"vaporwave" = -1
+"city pop" = -1 
+"cloud rap" = -1 
+"breakcore" = -1
+"emo rap" = -1
+"witch house" = -1
+"hyperpop" = -1
+"trap" = 2000 
+"lolicore" = -1 
+"atmospheric drum and bass" = -1
+
+
