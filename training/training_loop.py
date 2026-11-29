@@ -26,6 +26,10 @@ from torch_utils.ops import grid_sample_gradfix
 import legacy
 from metrics import metric_main
 
+# Longest-side cap (px) for image grids embedded into tfevents. PNGs on disk
+# stay full-res; this just keeps the events file from ballooning.
+TB_IMAGE_MAX_DIM = 1280
+
 #----------------------------------------------------------------------------
 
 def setup_snapshot_image_grid(training_set, random_seed=0):
@@ -84,6 +88,7 @@ def save_image_grid(img, fname, drange, grid_size):
         PIL.Image.fromarray(img[:, :, 0], 'L').save(fname)
     if C == 3:
         PIL.Image.fromarray(img, 'RGB').save(fname)
+    return img
 
 #----------------------------------------------------------------------------
 
@@ -351,7 +356,11 @@ def training_loop(
         # Save image snapshot.
         if (rank == 0) and (image_snapshot_ticks is not None) and (done or cur_tick % image_snapshot_ticks == 0):
             images = torch.cat([G_ema(z=z, c=c, noise_mode='const').cpu() for z, c in zip(grid_z, grid_c)]).numpy()
-            save_image_grid(images, os.path.join(run_dir, f'fakes{cur_nimg//1000:06d}.png'), drange=[-1,1], grid_size=grid_size)
+            grid = save_image_grid(images, os.path.join(run_dir, f'fakes{cur_nimg//1000:06d}.png'), drange=[-1,1], grid_size=grid_size)
+            if stats_tfevents is not None:
+                pil = PIL.Image.fromarray(grid)
+                pil.thumbnail((TB_IMAGE_MAX_DIM, TB_IMAGE_MAX_DIM), PIL.Image.LANCZOS)
+                stats_tfevents.add_image('samples/grid', np.array(pil), global_step=cur_nimg // 1000, dataformats='HWC')
 
         # Save network snapshot.
         snapshot_pkl = None
