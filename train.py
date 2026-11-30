@@ -135,7 +135,7 @@ def parse_comma_separated_list(s):
 @click.option('--cond',         help='Train conditional model', metavar='BOOL',                 type=bool, default=False, show_default=True)
 @click.option('--mirror',       help='Enable dataset x-flips', metavar='BOOL',                  type=bool, default=False, show_default=True)
 @click.option('--aug',          help='Augmentation mode',                                       type=click.Choice(['noaug', 'ada', 'fixed']), default='ada', show_default=True)
-@click.option('--aug-pipe',     help='Augmentation category preset',                            type=click.Choice(['bgc', 'bg', 'bgc-safe', 'bgc-norot', 'bg-norot']), default='bgc', show_default=True)
+@click.option('--aug-pipe',     help='Augmentation category preset',                            type=click.Choice(['bgc', 'bg', 'bgc-safe', 'bgc-norot', 'bg-norot', 'bgcfnc-norot']), default='bgc', show_default=True)
 @click.option('--resume',       help='Resume from given network pickle', metavar='[PATH|URL]',  type=str)
 @click.option('--resume-kimg',  help='Cumulative kimg of the --resume snapshot', metavar='INT', type=click.IntRange(min=0), default=0, show_default=True)
 @click.option('--freezed',      help='Freeze first layers of D', metavar='INT',                 type=click.IntRange(min=0), default=0, show_default=True)
@@ -264,8 +264,9 @@ def main(**kwargs):
             # (portraits, ballet, fashion, etc.). rotate90/rotate/lumaflip are
             # discrete transforms that leak into G when ADA drives augment_p near
             # 1 on tiny datasets — omit them.
-            'bgc-norot': dict(xflip=1, xint=1, scale=1, aniso=1, xfrac=1, brightness=1, contrast=1, hue=1, saturation=1),
-            'bg-norot':  dict(xflip=1, xint=1, scale=1, aniso=1, xfrac=1),
+            'bgc-norot':    dict(xflip=1, xint=1, scale=1, aniso=1, xfrac=1, brightness=1, contrast=1, hue=1, saturation=1),
+            'bg-norot':     dict(xflip=1, xint=1, scale=1, aniso=1, xfrac=1),
+            'bgcfnc-norot': dict(xflip=1, xint=1, scale=1, aniso=1, xfrac=1, brightness=1, contrast=1, hue=1, saturation=1, imgfilter=1, noise=1, cutout=1),
         }
         c.augment_kwargs = dnnlib.EasyDict(class_name='training.augment.AugmentPipe', **aug_presets[opts.aug_pipe])
         if opts.aug == 'ada':
