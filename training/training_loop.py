@@ -159,6 +159,7 @@ def training_loop(
     G_ema = copy.deepcopy(G).eval()
 
     # Resume from existing pickle.
+    resume_data = None
     if (resume_pkl is not None) and (rank == 0):
         print(f'Resuming from "{resume_pkl}"')
         with dnnlib.util.open_url(resume_pkl) as f:
@@ -183,6 +184,8 @@ def training_loop(
         augment_pipe.p.copy_(torch.as_tensor(augment_p))
         if ada_target is not None:
             ada_stats = training_stats.Collector(regex='Loss/signs/real')
+            if (resume_data is not None) and (resume_data.get('augment_pipe') is not None):
+                augment_pipe.p.copy_(resume_data['augment_pipe'].p)
 
     # Distribute across GPUs.
     if rank == 0:
