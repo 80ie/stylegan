@@ -31,6 +31,7 @@ class Dataset(torch.utils.data.Dataset):
         use_labels  = False,    # Enable conditioning labels? False = label dimension is zero.
         xflip       = False,    # Artificially double the size of the dataset via x-flips. Applied after max_size.
         random_seed = 0,        # Random seed to use when applying max_size.
+        index_file  = None,     # JSON list of raw image indices to use; repeats oversample. Applied before max_size.
     ):
         self._name = name
         self._raw_shape = list(raw_shape)
@@ -40,6 +41,11 @@ class Dataset(torch.utils.data.Dataset):
 
         # Apply max_size.
         self._raw_idx = np.arange(self._raw_shape[0], dtype=np.int64)
+        if index_file is not None:
+            with open(index_file) as f:
+                self._raw_idx = np.array(json.load(f), dtype=np.int64)
+            if self._raw_idx.ndim != 1 or self._raw_idx.size == 0 or self._raw_idx.min() < 0 or self._raw_idx.max() >= self._raw_shape[0]:
+                raise IOError(f'{index_file}: expected a non-empty list of indices in [0, {self._raw_shape[0]})')
         if (max_size is not None) and (self._raw_idx.size > max_size):
             np.random.RandomState(random_seed).shuffle(self._raw_idx)
             self._raw_idx = np.sort(self._raw_idx[:max_size])
