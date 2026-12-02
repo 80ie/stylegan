@@ -18,16 +18,48 @@ else
 	echo "Warning: using HDD dataset at $DATASET (copy to $NVME_DATA to avoid I/O bottleneck)" >&2
 fi
 
-LOCAL_FFHQ_F="$ROOT_DIR/models/stylegan2/stylegan2-ffhq-1024x1024.pkl"
-if [[ -n "${RESUME:-}" ]]; then
-	RESUME_PKL="$RESUME"
-elif [[ -f "$LOCAL_FFHQ_F" ]]; then
-	RESUME_PKL="$LOCAL_FFHQ_F"
+OUTDIR="${OUTDIR:-runs/ohx}"
+if [[ "$OUTDIR" = /* ]]; then
+	OUTDIR_ABS="$OUTDIR"
 else
-	RESUME_PKL="https://api.ngc.nvidia.com/v2/models/nvidia/research/stylegan2/versions/1/files/stylegan2-ffhq-1024x1024.pkl"
+	OUTDIR_ABS="$ROOT_DIR/stylegan3/$OUTDIR"
 fi
 
-OUTDIR="${OUTDIR:-runs/ohx}"
+LOCAL_FFHQ_F="$ROOT_DIR/models/stylegan2/stylegan2-ffhq-1024x1024.pkl"
+if [[ -f "$LOCAL_FFHQ_F" ]]; then
+	FFHQ_PKL="$LOCAL_FFHQ_F"
+else
+	FFHQ_PKL="https://api.ngc.nvidia.com/v2/models/nvidia/research/stylegan2/versions/1/files/stylegan2-ffhq-1024x1024.pkl"
+fi
+BASE_PKL="${BASE_PKL:-$FFHQ_PKL}"
+
+if [[ "${RESUME:-}" == "ffhq" ]]; then
+	RESUME_PKL="$FFHQ_PKL"
+elif [[ -n "${RESUME:-}" ]]; then
+	RESUME_PKL="$RESUME"
+else
+	LATEST_CKPT=""
+	if [[ -d "$OUTDIR_ABS" ]]; then
+		LATEST_CKPT=$(find "$OUTDIR_ABS" -maxdepth 2 -type f \
+			-name 'network-snapshot-*.pkl' ! -name 'network-snapshot-000000.pkl' \
+			-printf '%T@ %p\n' | sort -nr | awk 'NR==1 { sub(/^[^ ]+ /, ""); p=$0 } END { print p }')
+	fi
+	if [[ -n "$LATEST_CKPT" ]]; then
+		RESUME_PKL="$LATEST_CKPT"
+	else
+		RESUME_PKL="$BASE_PKL"
+	fi
+fi
+
+# RESUME_KIMG=auto reads the cumulative kimg from the pickle name (*-NNNNNN.pkl).
+RESUME_KIMG="${RESUME_KIMG:-0}"
+if [[ "$RESUME_KIMG" == "auto" ]]; then
+	if [[ "$(basename "$RESUME_PKL")" =~ -([0-9]{6})\.pkl$ ]]; then
+		RESUME_KIMG=$((10#${BASH_REMATCH[1]}))
+	else
+		RESUME_KIMG=0
+	fi
+fi
 
 # MODE=duo  : both GPUs (default).
 # MODE=solo : display-safe — pin everything to the non-display GPU,
@@ -52,7 +84,16 @@ fi
 
 BATCH="${BATCH:-32}"
 BATCH_GPU="${BATCH_GPU:-4}"
-GAMMA="${GAMMA:-10}"
+GAMMA="${GAMMA:-40}"
+GLR="${GLR:-0.001}"
+DLR="${DLR:-0.001}"
+EMA_KIMG="${EMA_KIMG:-25}"
+AUG="${AUG:-ada}"
+AUG_PIPE="${AUG_PIPE:-bgcfnc-norot}"
+AUG_P="${AUG_P:-0.3}"
+ADA_TARGET="${ADA_TARGET:-0.75}"
+FREEZED="${FREEZED:-0}"
+INDEX_FILE="${INDEX_FILE:-}"
 KIMG="${KIMG:-3000}"
 SNAP="${SNAP:-15}"
 IMG_SNAP="${IMG_SNAP:-5}"
@@ -97,6 +138,20 @@ if [[ "$START_TB" == "1" && "$IS_DRY_RUN" == "0" ]]; then
 	fi
 fi
 
+echo "Resuming from: $RESUME_PKL (kimg $RESUME_KIMG)"
+
+AUG_ARGS=(--aug="$AUG")
+if [[ "$AUG" == "fixed" ]]; then
+	AUG_ARGS+=(--aug-pipe="$AUG_PIPE" --p="$AUG_P")
+elif [[ "$AUG" == "ada" ]]; then
+	AUG_ARGS+=(--aug-pipe="$AUG_PIPE" --target="$ADA_TARGET")
+fi
+
+EXTRA_ARGS=()
+if [[ -n "$INDEX_FILE" ]]; then
+	EXTRA_ARGS+=(--index-file="$INDEX_FILE")
+fi
+
 exec "$PYTHON" train.py \
 	--outdir="$OUTDIR" \
 	--cfg=stylegan2 \
@@ -106,12 +161,14 @@ exec "$PYTHON" train.py \
 	--batch-gpu="$BATCH_GPU" \
 	--mbstd-group=4 \
 	--gamma="$GAMMA" \
+	--glr="$GLR" \
+	--dlr="$DLR" \
+	--ema-kimg="$EMA_KIMG" \
 	--mirror=0 \
-	--aug=ada \
-	--aug-pipe=bgc-norot \
-	--target=0.6 \
+	"${AUG_ARGS[@]}" \
 	--resume="$RESUME_PKL" \
-	--freezed=0 \
+	--resume-kimg="$RESUME_KIMG" \
+	--freezed="$FREEZED" \
 	--kimg="$KIMG" \
 	--tick=4 \
 	--snap="$SNAP" \
@@ -119,4 +176,5 @@ exec "$PYTHON" train.py \
 	--metrics="$METRICS" \
 	--workers="$WORKERS" \
 	--desc="$DESC" \
+	"${EXTRA_ARGS[@]}" \
 	"$@"
