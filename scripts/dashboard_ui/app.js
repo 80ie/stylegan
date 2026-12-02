@@ -1,0 +1,1739 @@
+(() => {
+  const RUN_COLORS = [
+    "#83a598", "#fe8019", "#b8bb26", "#d3869b", "#fabd2f",
+    "#8ec07c", "#fb4934", "#d65d0e", "#b16286", "#689d6a",
+  ];
+  const HUE_COLORS = [
+    "#00bcd4", "#2196f3", "#3f51b5", "#7e57c2", "#ab47bc", "#ec407a",
+    "#e53935", "#fb8c00", "#fdd835", "#9ccc65", "#43a047", "#26a69a",
+  ];
+
+  const DEFAULT_CHARTS = [
+    { id: "fid", title: "FID (fid50k_full)", kind: "metric", metric: "fid50k_full", subtitle: "lower is better" },
+    { id: "aug", title: "Augment p", kind: "series", keys: [{ key: "Progress/augment", label: "p", dash: "solid" }] },
+    {
+      id: "scores",
+      title: "D Scores",
+      subtitle: "real (solid) · fake (dashed)",
+      kind: "series",
+      zeroLine: true,
+      keys: [
+        { key: "Loss/scores/real", label: "real", dash: "solid" },
+        { key: "Loss/scores/fake", label: "fake", dash: "dashed" },
+      ],
+    },
+    {
+      id: "signs",
+      title: "D Signs",
+      subtitle: "real (solid) · fake (dashed)",
+      kind: "series",
+      refLines: [0.7, -0.7],
+      keys: [
+        { key: "Loss/signs/real", label: "real", dash: "solid" },
+        { key: "Loss/signs/fake", label: "fake", dash: "dashed" },
+      ],
+    },
+    {
+      id: "losses",
+      title: "Losses (D / G)",
+      subtitle: "D (solid) · G (dashed)",
+      kind: "series",
+      keys: [
+        { key: "Loss/D/loss", label: "D", dash: "solid" },
+        { key: "Loss/G/loss", label: "G", dash: "dashed" },
+      ],
+    },
+    {
+      id: "reg",
+      title: "R1 Penalty & D Reg",
+      subtitle: "r1_penalty (solid) · D/reg (dashed)",
+      kind: "series",
+      keys: [
+        { key: "Loss/r1_penalty", label: "r1", dash: "solid" },
+        { key: "Loss/D/reg", label: "D/reg", dash: "dashed" },
+      ],
+    },
+    {
+      id: "pl",
+      title: "Path Length Penalty",
+      kind: "series",
+      keys: [{ key: "Loss/pl_penalty", label: "pl", dash: "solid" }],
+    },
+    {
+      id: "speed",
+      title: "Training Speed (sec / kimg)",
+      kind: "series",
+      keys: [{ key: "Timing/sec_per_kimg", label: "sec/kimg", dash: "solid" }],
+    },
+  ];
+
+  const state = {
+    groups: [],
+    group: null,
+    runs: [],
+    selected: new Set(),
+    runFilter: "",
+    activeTab: "scalars",
+    smoothing: 0,
+    xAxis: "kimg",
+    clipOutliers: true,
+    logScale: new Set(),
+    customCharts: [],
+    compareVisible: true,
+    autoRefreshSec: 0,
+    autoRefreshTimer: null,
+    // D-gap
+    dgapMode: "noaug",
+    dgapRight: "gap",
+    evalPolling: null,
+    evalWasRunning: false,
+    // Images
+    imgRunA: null,
+    imgSnapA: null,
+    imgRunB: "",
+    imgSnapB: "",
+    imgViewMode: "grid",
+    imgCols: 4,
+    gridInfoA: null,
+    gridInfoB: null,
+    // Lightbox
+    lbOpen: false,
+    lbTileIdx: 0,
+    lbMode: "single", // single | wipe | sync
+    lbScale: 1,
+    lbTx: 0,
+    lbTy: 0,
+    lbWipePct: 50,
+    lbPixelated: false,
+    lbPeekingB: false,
+    lbNaturalSize: 1024,
+    // Palette
+    hueRun: null,
+    hueData: null,
+    hueSnap: null,
+  };
+
+  const charts = new Map(); // id -> echarts instance
+  const chartOptionsCache = new Map(); // id -> last option for expand modal
+  let modalChart = null;
+
+  const $ = (id) => document.getElementById(id);
+
+  function fmtAge(sec) {
+    if (sec == null) return "—";
+    if (sec < 90) return `${Math.round(sec)}s`;
+    if (sec < 5400) return `${Math.round(sec / 60)}m`;
+    if (sec < 172800) return `${(sec / 3600).toFixed(1)}h`;
+    return `${(sec / 86400).toFixed(1)}d`;
+  }
+
+  function fmtNum(v, digits = 2) {
+    if (v == null || Number.isNaN(v)) return "—";
+    return Number(v).toFixed(digits);
+  }
+
+  function runColor(runName) {
+    const idx = state.runs.findIndex((r) => r.name === runName);
+    return RUN_COLORS[(idx >= 0 ? idx : 0) % RUN_COLORS.length];
+  }
+
+  function selectedRuns() {
+    return state.runs.filter((r) => state.selected.has(r.name));
+  }
+
+  function emaSmooth(pairs, alpha) {
+    if (alpha <= 0 || pairs.length < 2) return pairs;
+    const out = [pairs[0]];
+    let prev = pairs[0][1];
+    for (let i = 1; i < pairs.length; i++) {
+      prev = alpha * prev + (1 - alpha) * pairs[i][1];
+      out.push([pairs[i][0], prev]);
+    }
+    return out;
+  }
+
+  function getRunX(run) {
+    if (state.xAxis === "hours") return run.series["Timing/total_hours"] || [];
+    if (state.xAxis === "tick") return run.series["Progress/tick"] || [];
+    return run.series["Progress/kimg"] || [];
+  }
+
+  function getPairs(run, key) {
+    const xs = getRunX(run);
+    const ys = run.series[key] || [];
+    const pairs = [];
+    const n = Math.min(xs.length, ys.length);
+    for (let i = 0; i < n; i++) {
+      if (xs[i] != null && ys[i] != null) {
+        if (state.clipOutliers && i === 0 && n > 2) {
+          const v0 = Math.abs(ys[0]);
+          const v1 = Math.abs(ys[1]);
+          if (v1 > 0 && v0 > v1 * 3.5) continue;
+        }
+        pairs.push([xs[i], ys[i]]);
+      }
+    }
+    return emaSmooth(pairs, state.smoothing);
+  }
+
+  function baseChartOption({ xName, yLog = false, series = [], extra = {} }) {
+    return {
+      animation: false,
+      backgroundColor: "transparent",
+      tooltip: {
+        trigger: "axis",
+        backgroundColor: "rgba(40, 40, 40, 0.96)",
+        borderColor: "#665c54",
+        borderWidth: 1,
+        textStyle: { color: "#ebdbb2", fontSize: 11.5, fontFamily: "ui-monospace, monospace" },
+        axisPointer: { type: "cross", lineStyle: { color: "#7c6f64", width: 1 } },
+        valueFormatter: (v) => (typeof v === "number" ? (Math.abs(v) >= 100 ? v.toFixed(1) : v.toFixed(4)) : v),
+      },
+      legend: {
+        type: "scroll",
+        bottom: 2,
+        left: 10,
+        right: 10,
+        itemWidth: 14,
+        itemHeight: 8,
+        textStyle: { color: "#bdae93", fontSize: 11, fontFamily: "ui-monospace, monospace" },
+        pageIconColor: "#83a598",
+        pageTextStyle: { color: "#bdae93" },
+      },
+      grid: { left: 52, right: 16, top: 14, bottom: 42 },
+      xAxis: {
+        type: "value",
+        name: xName || "",
+        nameLocation: "middle",
+        nameGap: 20,
+        nameTextStyle: { color: "#928374", fontSize: 10.5 },
+        scale: true,
+        axisLine: { lineStyle: { color: "#504945" } },
+        axisLabel: { color: "#a89984", fontSize: 10.5, fontFamily: "ui-monospace, monospace" },
+        splitLine: { lineStyle: { color: "#3c3836" } },
+      },
+      yAxis: {
+        type: yLog ? "log" : "value",
+        scale: true,
+        axisLine: { show: false },
+        axisLabel: { color: "#a89984", fontSize: 10.5, fontFamily: "ui-monospace, monospace" },
+        splitLine: { lineStyle: { color: "#3c3836" } },
+      },
+      dataZoom: [
+        { type: "inside", xAxisIndex: 0, filterMode: "none" },
+      ],
+      series,
+      ...extra,
+    };
+  }
+
+  function ensureChart(id, el) {
+    let inst = charts.get(id);
+    if (inst && inst.getDom() !== el) {
+      inst.dispose();
+      inst = null;
+    }
+    if (!inst) {
+      inst = echarts.init(el, null, { renderer: "canvas" });
+      charts.set(id, inst);
+    }
+    return inst;
+  }
+
+  function resizeVisibleCharts() {
+    for (const inst of charts.values()) {
+      const dom = inst.getDom();
+      if (dom && dom.offsetWidth > 0 && dom.offsetHeight > 0) {
+        inst.resize();
+      }
+    }
+    if (modalChart) modalChart.resize();
+  }
+
+  // --- Data fetching ---
+  async function apiJson(url, opts) {
+    const r = await fetch(url, opts);
+    if (!r.ok) throw new Error(`${r.status} ${await r.text()}`);
+    return r.json();
+  }
+
+  async function refreshGpu() {
+    try {
+      const data = await apiJson("/api/gpu");
+      const strip = $("gpuStrip");
+      if (data.error && !(data.gpus || []).length) {
+        strip.innerHTML = `<div class="gpu-pill hot" title="${data.error.replace(/"/g, "&quot;")}"><span class="dot"></span><span>GPU stats n/a</span></div>`;
+        return;
+      }
+      strip.innerHTML = (data.gpus || [])
+        .map((g) => {
+          const cls = g.util >= 80 ? "hot" : g.util >= 25 ? "busy" : "";
+          const gbU = (g.mem_used / 1024).toFixed(1);
+          const gbT = (g.mem_total / 1024).toFixed(0);
+          return `<div class="gpu-pill ${cls}" title="GPU ${g.index}: ${g.name} (${g.temp}°C)">
+            <span class="dot"></span>
+            <span>GPU${g.index} ${g.util}% · ${gbU}/${gbT}G</span>
+          </div>`;
+        })
+        .join("");
+    } catch (_) {}
+  }
+
+  async function loadGroups() {
+    const data = await apiJson("/api/groups");
+    state.groups = data.groups || [];
+    const sel = $("groupSelect");
+    sel.innerHTML = state.groups
+      .map((g) => `<option value="${g.name}">${g.name} (${g.count})</option>`)
+      .join("");
+    if (!state.group && state.groups.length) {
+      state.group = state.groups[0].name;
+    }
+    sel.value = state.group || "";
+    if (state.group) await loadGroup(state.group, true);
+  }
+
+  async function loadGroup(group, resetSelection = false) {
+    state.group = group;
+    const data = await apiJson(`/api/group/${encodeURIComponent(group)}`);
+    const prevNames = new Set(state.runs.map((r) => r.name));
+    state.runs = data.runs || [];
+
+    if (resetSelection || state.selected.size === 0) {
+      state.selected = new Set(state.runs.map((r) => r.name));
+    } else {
+      // Auto-select newly discovered runs; drop vanished runs
+      const curNames = new Set(state.runs.map((r) => r.name));
+      for (const n of [...state.selected]) {
+        if (!curNames.has(n)) state.selected.delete(n);
+      }
+      for (const r of state.runs) {
+        if (!prevNames.has(r.name)) state.selected.add(r.name);
+      }
+    }
+
+    syncImageSelectors();
+    syncHueSelectors();
+    renderSidebar();
+    renderAll();
+  }
+
+  // --- Sidebar ---
+  function renderSidebar() {
+    const list = $("runList");
+    const q = state.runFilter.trim().toLowerCase();
+    const runsToShow = [...state.runs].reverse().filter((r) => {
+      if (!q) return true;
+      const o = r.opts;
+      const hay = `${r.name} gamma${o.gamma} fz${o.freezed} ${o.aug_mode} ${o.subset}`.toLowerCase();
+      return hay.includes(q);
+    });
+
+    list.innerHTML = runsToShow
+      .map((r) => {
+        const checked = state.selected.has(r.name);
+        const col = runColor(r.name);
+        const kimgs = r.series["Progress/kimg"] || [];
+        const lastK = kimgs.length ? Math.round(kimgs[kimgs.length - 1]) : 0;
+        const fids = r.metrics.fid50k_full || [];
+        const lastFid = fids.length ? fids[fids.length - 1].value : null;
+        const bestFid = fids.length ? Math.min(...fids.map((x) => x.value)) : null;
+        const isLive = r.age_sec != null && r.age_sec < 360;
+        const o = r.opts;
+        const augStr = o.aug_mode === "ada" ? `ada ${o.ada_target}` : o.aug_mode === "fixed" ? `p=${o.augment_p}` : "noaug";
+        const pills = [
+          o.gamma != null ? `γ${o.gamma}` : null,
+          o.freezed ? `fz${o.freezed}` : null,
+          augStr,
+          o.glr ? `lr ${o.glr}` : null,
+          o.gpus ? `${o.gpus}g` : null,
+          o.subset && o.subset.includes("dedup") ? "dedup" : null,
+        ].filter(Boolean);
+
+        return `<div class="run-item ${checked ? "" : "unchecked"}" data-run="${r.name}" style="--run-color:${col}">
+          <div class="run-item-top">
+            <input type="checkbox" ${checked ? "checked" : ""}>
+            <span class="run-id">${r.short}</span>
+            ${isLive ? `<span class="live-dot" title="Active (${fmtAge(r.age_sec)} ago)"></span>` : ""}
+            <div class="run-metrics-mini">
+              <span class="kimg-badge">${lastK}k</span>
+              ${lastFid != null ? `<span class="fid-badge" title="Latest FID (best ${bestFid.toFixed(2)})">${lastFid.toFixed(1)}</span>` : ""}
+            </div>
+          </div>
+          <div class="run-pills">
+            ${pills.map((p) => `<span class="pill">${p}</span>`).join("")}
+            <span class="pill" style="margin-left:auto;color:var(--text-muted);">${fmtAge(r.age_sec)}</span>
+          </div>
+        </div>`;
+      })
+      .join("");
+
+    list.querySelectorAll(".run-item").forEach((el) => {
+      const name = el.dataset.run;
+      el.addEventListener("click", (e) => {
+        if (e.target.tagName !== "INPUT") {
+          const cb = el.querySelector("input");
+          cb.checked = !cb.checked;
+        }
+        const cb = el.querySelector("input");
+        if (cb.checked) state.selected.add(name);
+        else state.selected.delete(name);
+        el.classList.toggle("unchecked", !cb.checked);
+        renderAll();
+      });
+      el.addEventListener("mouseenter", () => highlightRun(name, true));
+      el.addEventListener("mouseleave", () => highlightRun(name, false));
+    });
+  }
+
+  function highlightRun(runName, on) {
+    const run = state.runs.find((r) => r.name === runName);
+    if (!run) return;
+    for (const inst of charts.values()) {
+      const opt = inst.getOption();
+      if (!opt || !opt.series) continue;
+      opt.series.forEach((s, idx) => {
+        if (s.name && s.name.startsWith(run.short)) {
+          inst.dispatchAction({ type: on ? "highlight" : "downplay", seriesIndex: idx });
+        }
+      });
+    }
+  }
+
+  // --- Tab 1: Scalars ---
+  function renderCompareTable() {
+    const wrap = $("compareTableWrap");
+    wrap.style.display = state.compareVisible ? "block" : "none";
+    const runs = selectedRuns();
+    if (!runs.length) {
+      wrap.innerHTML = `<div class="empty-state">Select one or more runs from the sidebar.</div>`;
+      return;
+    }
+
+    const cols = [
+      { key: "short", label: "Run" },
+      { key: "kimg", label: "kimg" },
+      { key: "lastFid", label: "Last FID" },
+      { key: "bestFid", label: "Best FID" },
+      { key: "augCfg", label: "Aug", diffable: true },
+      { key: "curP", label: "Cur p" },
+      { key: "gamma", label: "γ", diffable: true },
+      { key: "freezed", label: "Freezed", diffable: true },
+      { key: "glr", label: "G LR", diffable: true },
+      { key: "dlr", label: "D LR", diffable: true },
+      { key: "gpus", label: "GPUs", diffable: true },
+      { key: "subset", label: "Subset", diffable: true },
+      { key: "dEvals", label: "D-Eval" },
+      { key: "age", label: "Updated" },
+    ];
+
+    const rows = runs.map((r) => {
+      const kimgs = r.series["Progress/kimg"] || [];
+      const curP = r.series["Progress/augment"] || [];
+      const fids = (r.metrics.fid50k_full || []).map((x) => x.value);
+      const o = r.opts;
+      return {
+        _name: r.name,
+        short: r.short,
+        kimg: kimgs.length ? Math.round(kimgs[kimgs.length - 1]) : 0,
+        lastFid: fids.length ? fids[fids.length - 1].toFixed(2) : "—",
+        bestFid: fids.length ? Math.min(...fids).toFixed(2) : "—",
+        augCfg: o.aug_mode === "ada" ? `ada(${o.ada_target})` : o.aug_mode === "fixed" ? `fixed(${o.augment_p})` : "none",
+        curP: curP.length && curP[curP.length - 1] != null ? curP[curP.length - 1].toFixed(3) : "—",
+        gamma: o.gamma ?? "—",
+        freezed: o.freezed ?? 0,
+        glr: o.glr ?? "—",
+        dlr: o.dlr ?? "—",
+        gpus: o.gpus ?? "—",
+        subset: (o.subset || "full").replace(/\.json$/, ""),
+        dEvals: `${r.dgap.length}/${r.pkls.length}`,
+        age: fmtAge(r.age_sec),
+      };
+    });
+
+    const diffKeys = new Set();
+    for (const c of cols) {
+      if (!c.diffable || rows.length < 2) continue;
+      const vals = new Set(rows.map((r) => String(r[c.key])));
+      if (vals.size > 1) diffKeys.add(c.key);
+    }
+
+    const bestOverallFid = Math.min(
+      ...rows.map((r) => parseFloat(r.bestFid)).filter((v) => !Number.isNaN(v))
+    );
+
+    wrap.innerHTML = `<table class="data-table">
+      <thead><tr>${cols.map((c) => `<th>${c.label}</th>`).join("")}</tr></thead>
+      <tbody>
+        ${rows
+          .map((row) => {
+            const col = runColor(row._name);
+            return `<tr>${cols
+              .map((c) => {
+                if (c.key === "short") {
+                  return `<td><span class="swatch" style="background:${col}"></span><strong>${row.short}</strong></td>`;
+                }
+                let cls = diffKeys.has(c.key) ? "diff" : "";
+                if (c.key === "bestFid" && parseFloat(row.bestFid) === bestOverallFid) cls += " good";
+                return `<td class="${cls.trim()}">${row[c.key]}</td>`;
+              })
+              .join("")}</tr>`;
+          })
+          .join("")}
+      </tbody>
+    </table>`;
+  }
+
+  function populateCustomMetricSelect() {
+    const keys = new Set();
+    for (const r of state.runs) {
+      for (const k of Object.keys(r.series)) keys.add(k);
+    }
+    const sel = $("customMetricSelect");
+    const prev = sel.value;
+    const sorted = [...keys].sort();
+    sel.innerHTML = sorted.map((k) => `<option value="${k}">${k}</option>`).join("");
+    if (prev && keys.has(prev)) sel.value = prev;
+    else if (keys.has("Resources/peak_gpu_mem_gb")) sel.value = "Resources/peak_gpu_mem_gb";
+  }
+
+  function buildScalarOption(spec, runs) {
+    const yLog = state.logScale.has(spec.id);
+    const series = [];
+
+    if (spec.kind === "metric") {
+      for (const r of runs) {
+        const pts = (r.metrics[spec.metric] || [])
+          .filter((p) => p.kimg != null)
+          .map((p) => [p.kimg, p.value]);
+        if (!pts.length) continue;
+        series.push({
+          name: r.short,
+          type: "line",
+          data: pts,
+          symbol: "circle",
+          symbolSize: 7,
+          lineStyle: { width: 2.5, color: runColor(r.name) },
+          itemStyle: { color: runColor(r.name) },
+          emphasis: { focus: "series" },
+        });
+      }
+      return baseChartOption({ xName: "kimg", yLog, series });
+    }
+
+    const markLines = [];
+    if (spec.zeroLine) markLines.push({ yAxis: 0, lineStyle: { color: "#665c54", type: "dotted" } });
+    if (spec.refLines) {
+      for (const rv of spec.refLines) {
+        markLines.push({ yAxis: rv, lineStyle: { color: "#665c54", type: "dashed" } });
+      }
+    }
+
+    for (const r of runs) {
+      const col = runColor(r.name);
+      spec.keys.forEach((kd, idx) => {
+        const pts = getPairs(r, kd.key);
+        if (!pts.length) return;
+        const s = {
+          name: spec.keys.length > 1 ? `${r.short} ${kd.label}` : r.short,
+          type: "line",
+          data: pts,
+          showSymbol: false,
+          lineStyle: { width: idx === 0 ? 2.1 : 1.6, type: kd.dash || "solid", color: col },
+          itemStyle: { color: col },
+          emphasis: { focus: "series" },
+        };
+        if (markLines.length && series.length === 0) {
+          s.markLine = { silent: true, symbol: "none", label: { show: false }, data: markLines };
+        }
+        series.push(s);
+      });
+    }
+    return baseChartOption({ xName: state.xAxis, yLog, series });
+  }
+
+  function renderScalars() {
+    renderCompareTable();
+    populateCustomMetricSelect();
+    const grid = $("scalarGrid");
+    const specs = [...DEFAULT_CHARTS, ...state.customCharts];
+    const runs = selectedRuns();
+
+    // Rebuild DOM only if chart list changed
+    const currentIds = [...grid.querySelectorAll(".card")].map((c) => c.dataset.cid).join(",");
+    const nextIds = specs.map((s) => s.id).join(",");
+    if (currentIds !== nextIds) {
+      grid.innerHTML = specs
+        .map((s) => {
+          const isLog = state.logScale.has(s.id);
+          return `<div class="card" data-cid="${s.id}">
+            <div class="card-head">
+              <div class="card-title">
+                <span>${s.title}</span>
+                ${s.subtitle ? `<span class="card-subtitle">${s.subtitle}</span>` : ""}
+              </div>
+              <div class="card-actions">
+                <button class="btn btn-sm ${isLog ? "btn-active" : ""}" data-log="${s.id}" title="Toggle log Y axis">LOG</button>
+                <button class="btn btn-sm" data-expand="${s.id}" title="Expand chart">⤢</button>
+                ${s.custom ? `<button class="btn btn-sm" data-remove="${s.id}" title="Remove">✕</button>` : ""}
+              </div>
+            </div>
+            <div id="chart-${s.id}" class="chart-box"></div>
+          </div>`;
+        })
+        .join("");
+
+      grid.querySelectorAll("[data-log]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const cid = btn.dataset.log;
+          if (state.logScale.has(cid)) state.logScale.delete(cid);
+          else state.logScale.add(cid);
+          btn.classList.toggle("btn-active", state.logScale.has(cid));
+          renderScalars();
+        });
+      });
+      grid.querySelectorAll("[data-expand]").forEach((btn) => {
+        btn.addEventListener("click", () => openChartModal(btn.dataset.expand));
+      });
+      grid.querySelectorAll("[data-remove]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const cid = btn.dataset.remove;
+          state.customCharts = state.customCharts.filter((c) => c.id !== cid);
+          if (charts.has(cid)) {
+            charts.get(cid).dispose();
+            charts.delete(cid);
+          }
+          renderScalars();
+        });
+      });
+    }
+
+    for (const spec of specs) {
+      const el = $(`chart-${spec.id}`);
+      if (!el) continue;
+      const opt = buildScalarOption(spec, runs);
+      chartOptionsCache.set(spec.id, { title: spec.title, opt });
+      ensureChart(spec.id, el).setOption(opt, true);
+    }
+  }
+
+  // --- Tab 2: D Generalization ---
+  function renderDgap() {
+    const runs = selectedRuns();
+
+    // Update target dropdown
+    const tsel = $("evalTargetSelect");
+    const prevT = tsel.value;
+    const totalPending = runs.reduce((acc, r) => acc + Math.max(0, r.pkls.length - r.dgap.length), 0);
+    const opts = [
+      `<option value="__ALL__">All selected (${totalPending} pending)</option>`,
+      ...runs.map((r) => {
+        const pend = Math.max(0, r.pkls.length - r.dgap.length);
+        return `<option value="${r.name}">${r.short} (${r.dgap.length}/${r.pkls.length}, ${pend} pending)</option>`;
+      }),
+    ];
+    tsel.innerHTML = opts.join("");
+    if (prevT && [...tsel.options].some((o) => o.value === prevT)) tsel.value = prevT;
+
+    const mode = state.dgapMode;
+    const logitSeries = [];
+    const rightSeries = [];
+    const trows = [];
+
+    for (const r of runs) {
+      const col = runColor(r.name);
+      const pts = r.dgap.filter((p) => p[mode]);
+      if (!pts.length) continue;
+
+      logitSeries.push({
+        name: `${r.short} train`,
+        type: "line",
+        data: pts.map((p) => [p.kimg, p[mode].train.mean]),
+        symbol: "circle",
+        symbolSize: 7,
+        lineStyle: { width: 2.4, color: col },
+        itemStyle: { color: col },
+      });
+      if (pts.some((p) => p[mode].near_unseen)) {
+        logitSeries.push({
+          name: `${r.short} near_unseen`,
+          type: "line",
+          data: pts.filter((p) => p[mode].near_unseen).map((p) => [p.kimg, p[mode].near_unseen.mean]),
+          symbol: "diamond",
+          symbolSize: 7,
+          lineStyle: { width: 2.0, type: "dotted", color: col },
+          itemStyle: { color: col },
+        });
+      }
+      logitSeries.push({
+        name: `${r.short} fake`,
+        type: "line",
+        data: pts.map((p) => [p.kimg, p[mode].fake.mean]),
+        symbol: "triangle",
+        symbolSize: 6,
+        lineStyle: { width: 1.8, type: "dashed", color: col },
+        itemStyle: { color: col },
+      });
+
+      if (state.dgapRight === "gap") {
+        const gapPts = pts
+          .filter((p) => p[mode].gap_train_unseen != null)
+          .map((p) => [p.kimg, p[mode].gap_train_unseen]);
+        if (gapPts.length) {
+          const s = {
+            name: `${r.short} gap`,
+            type: "line",
+            data: gapPts,
+            symbol: "circle",
+            symbolSize: 7,
+            lineStyle: { width: 2.5, color: col },
+            itemStyle: { color: col },
+          };
+          if (rightSeries.length === 0) {
+            s.markLine = {
+              silent: true,
+              symbol: "none",
+              label: { show: false },
+              data: [{ yAxis: 0, lineStyle: { color: "#7c6f64", type: "dashed" } }],
+            };
+          }
+          rightSeries.push(s);
+        }
+      } else {
+        rightSeries.push({
+          name: `${r.short} train sign`,
+          type: "line",
+          data: pts.map((p) => [p.kimg, p[mode].train.sign]),
+          symbol: "circle",
+          symbolSize: 6,
+          lineStyle: { width: 2.3, color: col },
+          itemStyle: { color: col },
+        });
+        if (pts.some((p) => p[mode].near_unseen)) {
+          rightSeries.push({
+            name: `${r.short} near sign`,
+            type: "line",
+            data: pts.filter((p) => p[mode].near_unseen).map((p) => [p.kimg, p[mode].near_unseen.sign]),
+            symbol: "diamond",
+            symbolSize: 6,
+            lineStyle: { width: 2.0, type: "dotted", color: col },
+            itemStyle: { color: col },
+          });
+        }
+      }
+
+      for (const p of pts) {
+        const m = p[mode];
+        trows.push({
+          runName: r.name,
+          short: r.short,
+          kimg: p.kimg,
+          aug_p: p.augment_p,
+          train: m.train.mean,
+          train_s: m.train.sign,
+          near: m.near_unseen ? m.near_unseen.mean : null,
+          near_s: m.near_unseen ? m.near_unseen.sign : null,
+          gap: m.gap_train_unseen ?? null,
+          fake: m.fake.mean,
+        });
+      }
+    }
+
+    $("dgapRightTitle").textContent =
+      state.dgapRight === "gap"
+        ? `Memorization Gap: D(train) − D(near_unseen) [${mode}]`
+        : `Real Signs: E[sign(D)] [${mode}]`;
+
+    const optL = baseChartOption({ xName: "kimg", series: logitSeries });
+    const optR = baseChartOption({ xName: "kimg", series: rightSeries });
+    chartOptionsCache.set("dgap-logits", { title: `D Logits [${mode}]`, opt: optL });
+    chartOptionsCache.set("dgap-gap", { title: $("dgapRightTitle").textContent, opt: optR });
+
+    ensureChart("dgap-logits", $("chart-dgap-logits")).setOption(optL, true);
+    ensureChart("dgap-gap", $("chart-dgap-gap")).setOption(optR, true);
+
+    const twrap = $("dgapTableWrap");
+    if (!trows.length) {
+      twrap.innerHTML = `<div class="empty-state">No <code>eval-d-gap.jsonl</code> records yet for selected runs. Click <strong>Evaluate Missing Snapshots</strong> above to run on GPU 1.</div>`;
+      return;
+    }
+
+    trows.sort((a, b) => a.short.localeCompare(b.short) || a.kimg - b.kimg);
+    twrap.innerHTML = `<table class="data-table">
+      <thead><tr>
+        <th>Run</th><th>kimg</th><th>aug p</th>
+        <th>D(train)</th><th>sign(tr)</th>
+        <th>D(near)</th><th>sign(near)</th>
+        <th>Gap (tr−near)</th><th>D(fake)</th>
+      </tr></thead>
+      <tbody>
+        ${trows
+          .map((row) => {
+            const gapCls = row.gap == null ? "" : row.gap > 0.8 ? "bad" : row.gap > 0.35 ? "warn" : "good";
+            return `<tr>
+              <td><span class="swatch" style="background:${runColor(row.runName)}"></span><strong>${row.short}</strong></td>
+              <td>${row.kimg}</td>
+              <td>${fmtNum(row.aug_p, 3)}</td>
+              <td>${fmtNum(row.train, 3)}</td>
+              <td>${fmtNum(row.train_s, 3)}</td>
+              <td>${fmtNum(row.near, 3)}</td>
+              <td>${fmtNum(row.near_s, 3)}</td>
+              <td class="${gapCls}">${row.gap != null ? (row.gap >= 0 ? "+" : "") + row.gap.toFixed(3) : "—"}</td>
+              <td>${fmtNum(row.fake, 3)}</td>
+            </tr>`;
+          })
+          .join("")}
+      </tbody>
+    </table>`;
+  }
+
+  async function pollEvalStatus() {
+    try {
+      const st = await apiJson("/api/eval/status");
+      const box = $("evalLogBox");
+      const btn = $("runEvalBtn");
+      if (st.lines && st.lines.length) {
+        box.style.display = "block";
+        box.textContent = st.lines.join("\n");
+        box.scrollTop = box.scrollHeight;
+      }
+      btn.disabled = !!st.running;
+      btn.textContent = st.running ? "⏳ Evaluating..." : "▶ Evaluate Missing Snapshots";
+
+      if (state.evalWasRunning && !st.running) {
+        state.evalWasRunning = false;
+        await loadGroup(state.group, false);
+      }
+      if (st.running) {
+        state.evalWasRunning = true;
+        if (!state.evalPolling) {
+          state.evalPolling = setInterval(pollEvalStatus, 1200);
+        }
+      } else if (state.evalPolling) {
+        clearInterval(state.evalPolling);
+        state.evalPolling = null;
+      }
+    } catch (_) {}
+  }
+
+  async function triggerEval() {
+    const target = $("evalTargetSelect").value;
+    const gpu = $("evalGpuSelect").value;
+    const runs = target === "__ALL__" ? selectedRuns().map((r) => r.name) : [target];
+    if (!runs.length) return;
+    try {
+      await apiJson("/api/eval/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ group: state.group, runs, gpu }),
+      });
+      state.evalWasRunning = true;
+      await pollEvalStatus();
+    } catch (e) {
+      const box = $("evalLogBox");
+      box.style.display = "block";
+      box.textContent = `Failed to start eval: ${e.message}`;
+    }
+  }
+
+  // --- Tab 3: Images & Full-Res Zoom Lightbox ---
+  function getRunByName(name) {
+    return state.runs.find((r) => r.name === name) || null;
+  }
+
+  function syncImageSelectors() {
+    const runsWithImgs = state.runs.filter((r) => r.images && r.images.length);
+    const selA = $("imgRunASelect");
+    const selB = $("imgRunBSelect");
+
+    selA.innerHTML = runsWithImgs
+      .map((r) => `<option value="${r.name}">${r.short} (${r.images.length})</option>`)
+      .join("");
+    selB.innerHTML =
+      `<option value="">Off</option>` +
+      runsWithImgs.map((r) => `<option value="${r.name}">${r.short} (${r.images.length})</option>`).join("");
+
+    if (!state.imgRunA || !runsWithImgs.some((r) => r.name === state.imgRunA)) {
+      state.imgRunA = runsWithImgs.length ? runsWithImgs[runsWithImgs.length - 1].name : null;
+    }
+    selA.value = state.imgRunA || "";
+
+    if (state.imgRunB && !runsWithImgs.some((r) => r.name === state.imgRunB)) {
+      state.imgRunB = "";
+    }
+    selB.value = state.imgRunB || "";
+
+    syncSnapDropdown("A");
+    syncSnapDropdown("B");
+  }
+
+  function syncSnapDropdown(which) {
+    const runName = which === "A" ? state.imgRunA : state.imgRunB;
+    const sel = $(which === "A" ? "imgSnapASelect" : "imgSnapBSelect");
+    const run = getRunByName(runName);
+    if (!run || !run.images.length) {
+      sel.innerHTML = `<option value="">—</option>`;
+      sel.disabled = true;
+      if (which === "A") state.imgSnapA = null;
+      else state.imgSnapB = "";
+      return;
+    }
+    sel.disabled = false;
+    sel.innerHTML = run.images.map((im) => `<option value="${im.name}">${im.name}</option>`).join("");
+    const cur = which === "A" ? state.imgSnapA : state.imgSnapB;
+    if (cur && run.images.some((im) => im.name === cur)) {
+      sel.value = cur;
+    } else {
+      const def =
+        which === "A"
+          ? run.images[run.images.length - 1].name
+          : run.images[Math.max(0, run.images.length - 2)].name;
+      sel.value = def;
+      if (which === "A") state.imgSnapA = def;
+      else state.imgSnapB = def;
+    }
+  }
+
+  function stepSnap(which, delta) {
+    const runName = which === "A" ? state.imgRunA : state.imgRunB;
+    const snap = which === "A" ? state.imgSnapA : state.imgSnapB;
+    const run = getRunByName(runName);
+    if (!run || !run.images.length) return;
+    const idx = run.images.findIndex((im) => im.name === snap);
+    const next = Math.max(0, Math.min(run.images.length - 1, idx + delta));
+    const name = run.images[next].name;
+    if (which === "A") {
+      state.imgSnapA = name;
+      $("imgSnapASelect").value = name;
+    } else {
+      state.imgSnapB = name;
+      $("imgSnapBSelect").value = name;
+    }
+    renderImages();
+    if (state.lbOpen) renderLightboxContent();
+  }
+
+  function tileUrl(runName, snapName, idx, size = 384, fmt = "webp") {
+    const run = getRunByName(runName);
+    const im = run && run.images.find((x) => x.name === snapName);
+    const v = im ? Math.floor(im.mtime) : 0;
+    return `/api/tile/${encodeURIComponent(state.group)}/${encodeURIComponent(runName)}/${encodeURIComponent(snapName)}?idx=${idx}&size=${size}&fmt=${fmt}&v=${v}`;
+  }
+
+  async function renderImages() {
+    const grid = $("imgGrid");
+    const infoEl = $("imgGridInfo");
+    if (!state.imgRunA || !state.imgSnapA) {
+      grid.innerHTML = `<div class="empty-state">No snapshot images in this run group.</div>`;
+      infoEl.textContent = "";
+      state.imgRenderSig = null;
+      return;
+    }
+
+    try {
+      state.gridInfoA = await apiJson(
+        `/api/grid_info/${encodeURIComponent(state.group)}/${encodeURIComponent(state.imgRunA)}/${encodeURIComponent(state.imgSnapA)}`
+      );
+    } catch (e) {
+      grid.innerHTML = `<div class="empty-state">Error reading grid: ${e.message}</div>`;
+      return;
+    }
+
+    const hasB = !!(state.imgRunB && state.imgSnapB);
+    if (hasB) {
+      try {
+        state.gridInfoB = await apiJson(
+          `/api/grid_info/${encodeURIComponent(state.group)}/${encodeURIComponent(state.imgRunB)}/${encodeURIComponent(state.imgSnapB)}`
+        );
+      } catch (_) {
+        state.gridInfoB = null;
+      }
+    } else {
+      state.gridInfoB = null;
+    }
+
+    // Skip DOM rebuild when nothing changed (avoids flicker on auto-refresh)
+    const sig = [
+      state.group, state.imgRunA, state.imgSnapA, state.gridInfoA.mtime,
+      state.imgRunB, state.imgSnapB, state.gridInfoB ? state.gridInfoB.mtime : "",
+      state.imgViewMode, state.imgCols,
+    ].join("|");
+    if (sig === state.imgRenderSig && grid.children.length) return;
+    state.imgRenderSig = sig;
+
+    const count = hasB && state.gridInfoB ? Math.min(state.gridInfoA.count, state.gridInfoB.count) : state.gridInfoA.count;
+    infoEl.textContent = `${count} tiles · ${state.gridInfoA.tile_size}×${state.gridInfoA.tile_size} (${state.gridInfoA.cols}×${state.gridInfoA.rows})`;
+
+    const effectiveView = hasB ? state.imgViewMode : "grid";
+    const cols = effectiveView === "pair" ? Math.max(1, Math.floor(state.imgCols / 2)) : state.imgCols;
+    grid.style.setProperty("--img-cols", String(cols));
+
+    const runA = getRunByName(state.imgRunA);
+    const runB = hasB ? getRunByName(state.imgRunB) : null;
+    const labelA = `${runA ? runA.short : ""} ${state.imgSnapA.replace(".png", "")}`;
+    const labelB = hasB ? `${runB ? runB.short : ""} ${state.imgSnapB.replace(".png", "")}` : "";
+    const thumbSize = cols <= 3 ? 512 : 384;
+
+    const cards = [];
+    for (let i = 0; i < count; i++) {
+      const urlA = tileUrl(state.imgRunA, state.imgSnapA, i, thumbSize, "webp");
+      const urlB = hasB ? tileUrl(state.imgRunB, state.imgSnapB, i, thumbSize, "webp") : "";
+      const tag = `#${String(i).padStart(2, "0")}`;
+
+      if (effectiveView === "pair") {
+        cards.push(`<div class="tile-card" data-tile="${i}">
+          <div class="tile-pair">
+            <div class="pair-cell">
+              <img src="${urlA}" loading="lazy" alt="${tag} A">
+              <span class="tile-badge">${tag} A</span>
+            </div>
+            <div class="pair-cell">
+              <img src="${urlB}" loading="lazy" alt="${tag} B">
+              <span class="tile-badge">B</span>
+            </div>
+          </div>
+        </div>`);
+      } else if (effectiveView === "wipe") {
+        cards.push(`<div class="tile-card" data-tile="${i}">
+          <div class="tile-media">
+            <div class="wipe-wrap" data-card-wipe style="--wipe:50%">
+              <img src="${urlB}" loading="lazy" alt="${tag} B">
+              <div class="wipe-top"><img src="${urlA}" loading="lazy" alt="${tag} A"></div>
+              <div class="wipe-line"><div class="wipe-handle">⇄</div></div>
+              <span class="tile-badge">${tag} A</span>
+              <span class="tile-badge right">B</span>
+            </div>
+          </div>
+        </div>`);
+      } else {
+        cards.push(`<div class="tile-card" data-tile="${i}" title="Click to zoom ${labelA} ${tag}">
+          <div class="tile-media">
+            <img src="${urlA}" loading="lazy" alt="${tag}">
+            <span class="tile-badge">${tag}</span>
+          </div>
+        </div>`);
+      }
+    }
+    grid.innerHTML = cards.join("");
+
+    // Bind wipe drag on wipe cards
+    grid.querySelectorAll("[data-card-wipe]").forEach((wrap) => {
+      const line = wrap.querySelector(".wipe-line");
+      let dragging = false;
+      const update = (clientX) => {
+        const rect = wrap.getBoundingClientRect();
+        const pct = Math.max(0, Math.min(100, ((clientX - rect.left) / rect.width) * 100));
+        wrap.style.setProperty("--wipe", `${pct}%`);
+      };
+      line.addEventListener("pointerdown", (e) => {
+        e.stopPropagation();
+        dragging = true;
+        line.setPointerCapture(e.pointerId);
+        update(e.clientX);
+      });
+      line.addEventListener("pointermove", (e) => {
+        if (!dragging) return;
+        e.stopPropagation();
+        update(e.clientX);
+      });
+      line.addEventListener("pointerup", (e) => {
+        if (!dragging) return;
+        e.stopPropagation();
+        dragging = false;
+      });
+      line.addEventListener("click", (e) => e.stopPropagation());
+    });
+
+    grid.querySelectorAll(".tile-card").forEach((card) => {
+      card.addEventListener("click", () => openLightbox(parseInt(card.dataset.tile, 10)));
+    });
+  }
+
+  // --- Full-Resolution Pan/Zoom Lightbox ---
+  function openLightbox(tileIdx) {
+    if (!state.gridInfoA) return;
+    state.lbOpen = true;
+    state.lbTileIdx = tileIdx;
+    state.lbNaturalSize = state.gridInfoA.tile_size || 1024;
+    state.lbPeekingB = false;
+
+    const hasB = !!(state.imgRunB && state.imgSnapB);
+    $("lbCompareMode").style.display = hasB ? "inline-flex" : "none";
+    if (!hasB) state.lbMode = "single";
+    else if (state.imgViewMode === "wipe") state.lbMode = "wipe";
+    else if (state.imgViewMode === "pair") state.lbMode = "sync";
+    syncLbModeButtons();
+
+    $("lightbox").classList.add("open");
+    renderLightboxContent(true);
+  }
+
+  function closeLightbox() {
+    state.lbOpen = false;
+    state.lbPeekingB = false;
+    $("lightbox").classList.remove("open");
+    $("lbStage").innerHTML = "";
+  }
+
+  function syncLbModeButtons() {
+    $("lbCompareMode").querySelectorAll("button").forEach((b) => {
+      b.classList.toggle("active", b.dataset.lbmode === state.lbMode);
+    });
+  }
+
+  function fitLightbox() {
+    const stage = $("lbStage");
+    const nat = state.lbNaturalSize;
+    const isSync = state.lbMode === "sync" && state.imgRunB && state.imgSnapB;
+    const availW = (isSync ? stage.clientWidth / 2 - 16 : stage.clientWidth) - 24;
+    const availH = stage.clientHeight - 24;
+    const scale = Math.max(0.2, Math.min(availW / nat, availH / nat));
+    state.lbScale = scale;
+    const paneW = isSync ? stage.clientWidth / 2 - 12 : stage.clientWidth;
+    const paneH = stage.clientHeight - (isSync ? 16 : 0);
+    state.lbTx = (paneW - nat * scale) / 2;
+    state.lbTy = (paneH - nat * scale) / 2;
+    applyLightboxTransform();
+  }
+
+  function setLightboxZoom(targetScale) {
+    const stage = $("lbStage");
+    const isSync = state.lbMode === "sync" && state.imgRunB && state.imgSnapB;
+    const paneW = isSync ? stage.clientWidth / 2 - 12 : stage.clientWidth;
+    const paneH = stage.clientHeight - (isSync ? 16 : 0);
+    const cx = paneW / 2;
+    const cy = paneH / 2;
+    zoomAtPoint(targetScale, cx, cy);
+  }
+
+  function zoomAtPoint(newScale, cx, cy) {
+    const clamped = Math.max(0.2, Math.min(12, newScale));
+    const ratio = clamped / state.lbScale;
+    state.lbTx = cx - (cx - state.lbTx) * ratio;
+    state.lbTy = cy - (cy - state.lbTy) * ratio;
+    state.lbScale = clamped;
+    applyLightboxTransform();
+  }
+
+  function applyLightboxTransform() {
+    const t = `translate(${state.lbTx}px, ${state.lbTy}px) scale(${state.lbScale})`;
+    $("lbStage").querySelectorAll(".lb-single-layer").forEach((layer) => {
+      layer.style.transform = t;
+    });
+    $("lbZoomReadout").textContent = `${Math.round(state.lbScale * 100)}%`;
+  }
+
+  function renderLightboxContent(resetFit = false) {
+    if (!state.lbOpen || !state.gridInfoA) return;
+    const stage = $("lbStage");
+    const nat = state.lbNaturalSize;
+    const hasB = !!(state.imgRunB && state.imgSnapB);
+    const runA = getRunByName(state.imgRunA);
+    const runB = hasB ? getRunByName(state.imgRunB) : null;
+    const labelA = `${runA ? runA.short : ""} / ${state.imgSnapA}`;
+    const labelB = hasB ? `${runB ? runB.short : ""} / ${state.imgSnapB}` : "";
+
+    const total = hasB && state.gridInfoB ? Math.min(state.gridInfoA.count, state.gridInfoB.count) : state.gridInfoA.count;
+    $("lbTitle").textContent = `Tile #${String(state.lbTileIdx).padStart(2, "0")} / ${total}`;
+    $("lbSnapBadge").textContent = hasB ? `A: ${labelA}   vs   B: ${labelB}` : labelA;
+
+    // Use lossless PNG for native full-resolution zoom inspection
+    const urlA = tileUrl(state.imgRunA, state.imgSnapA, state.lbTileIdx, nat, "png");
+    const urlB = hasB ? tileUrl(state.imgRunB, state.imgSnapB, state.lbTileIdx, nat, "png") : "";
+
+    stage.classList.toggle("lb-pixelated", state.lbPixelated);
+
+    if (hasB && state.lbMode === "sync") {
+      stage.innerHTML = `<div class="lb-split">
+        <div class="lb-pane" data-pan-surface>
+          <div class="lb-pane-label">A: ${labelA}</div>
+          <div class="lb-single-layer" style="width:${nat}px;height:${nat}px;">
+            <img src="${urlA}" width="${nat}" height="${nat}" alt="A">
+          </div>
+        </div>
+        <div class="lb-pane" data-pan-surface>
+          <div class="lb-pane-label">B: ${labelB}</div>
+          <div class="lb-single-layer" style="width:${nat}px;height:${nat}px;">
+            <img src="${urlB}" width="${nat}" height="${nat}" alt="B">
+          </div>
+        </div>
+      </div>`;
+    } else if (hasB && state.lbMode === "wipe") {
+      stage.innerHTML = `<div class="lb-pane" data-pan-surface style="width:100%;height:100%;border:none;border-radius:0;">
+        <div class="lb-pane-label">A (left): ${labelA}</div>
+        <div class="lb-pane-label" style="left:auto;right:10px;">B (right): ${labelB}</div>
+        <div class="lb-single-layer" style="width:${nat}px;height:${nat}px;">
+          <img src="${urlB}" width="${nat}" height="${nat}" style="position:absolute;inset:0;" alt="B">
+          <img id="lbWipeImgA" src="${urlA}" width="${nat}" height="${nat}" style="position:absolute;inset:0;clip-path:inset(0 ${100 - state.lbWipePct}% 0 0);" alt="A">
+        </div>
+        <div id="lbWipeBar" class="wipe-line" style="left:${state.lbWipePct}%;"><div class="wipe-handle">⇄</div></div>
+      </div>`;
+
+      const bar = $("lbWipeBar");
+      let draggingWipe = false;
+      const moveWipe = (clientX) => {
+        const rect = stage.getBoundingClientRect();
+        const screenX = clientX - rect.left;
+        const barPct = Math.max(0, Math.min(100, (screenX / rect.width) * 100));
+        bar.style.left = `${barPct}%`;
+        // Convert screen X to image-local clip percentage so wipe matches cursor even when zoomed/panned!
+        const imgX = (screenX - state.lbTx) / state.lbScale;
+        const imgPct = Math.max(0, Math.min(100, (imgX / nat) * 100));
+        state.lbWipePct = barPct;
+        const imgA = $("lbWipeImgA");
+        if (imgA) imgA.style.clipPath = `inset(0 ${100 - imgPct}% 0 0)`;
+      };
+      bar.addEventListener("pointerdown", (e) => {
+        e.stopPropagation();
+        draggingWipe = true;
+        bar.setPointerCapture(e.pointerId);
+        moveWipe(e.clientX);
+      });
+      bar.addEventListener("pointermove", (e) => {
+        if (!draggingWipe) return;
+        e.stopPropagation();
+        moveWipe(e.clientX);
+      });
+      bar.addEventListener("pointerup", () => { draggingWipe = false; });
+    } else {
+      stage.innerHTML = `<div class="lb-pane" data-pan-surface style="width:100%;height:100%;border:none;border-radius:0;">
+        <div id="lbSingleTag" class="lb-pane-label">${state.lbPeekingB && hasB ? `B: ${labelB}` : `A: ${labelA}`}</div>
+        <div class="lb-single-layer" style="width:${nat}px;height:${nat}px;">
+          <img id="lbImgA" src="${urlA}" width="${nat}" height="${nat}" style="position:absolute;inset:0;display:${state.lbPeekingB && hasB ? "none" : "block"};" alt="A">
+          ${hasB ? `<img id="lbImgB" src="${urlB}" width="${nat}" height="${nat}" style="position:absolute;inset:0;display:${state.lbPeekingB ? "block" : "none"};" alt="B">` : ""}
+        </div>
+      </div>`;
+    }
+
+    bindLightboxPanZoom();
+    if (resetFit) fitLightbox();
+    else applyLightboxTransform();
+    syncWipeClipToTransform();
+  }
+
+  function syncWipeClipToTransform() {
+    if (state.lbMode !== "wipe") return;
+    const stage = $("lbStage");
+    const imgA = $("lbWipeImgA");
+    if (!imgA || !stage) return;
+    const screenX = (state.lbWipePct / 100) * stage.clientWidth;
+    const imgX = (screenX - state.lbTx) / state.lbScale;
+    const imgPct = Math.max(0, Math.min(100, (imgX / state.lbNaturalSize) * 100));
+    imgA.style.clipPath = `inset(0 ${100 - imgPct}% 0 0)`;
+  }
+
+  function bindLightboxPanZoom() {
+    const surfaces = $("lbStage").querySelectorAll("[data-pan-surface]");
+    surfaces.forEach((surface) => {
+      let panning = false;
+      let lastX = 0;
+      let lastY = 0;
+
+      surface.addEventListener("wheel", (e) => {
+        e.preventDefault();
+        const rect = surface.getBoundingClientRect();
+        const cx = e.clientX - rect.left;
+        const cy = e.clientY - rect.top;
+        const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+        zoomAtPoint(state.lbScale * factor, cx, cy);
+        syncWipeClipToTransform();
+      }, { passive: false });
+
+      surface.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        panning = true;
+        lastX = e.clientX;
+        lastY = e.clientY;
+        $("lbStage").classList.add("grabbing");
+        surface.setPointerCapture(e.pointerId);
+      });
+
+      surface.addEventListener("pointermove", (e) => {
+        if (!panning) return;
+        state.lbTx += e.clientX - lastX;
+        state.lbTy += e.clientY - lastY;
+        lastX = e.clientX;
+        lastY = e.clientY;
+        applyLightboxTransform();
+        syncWipeClipToTransform();
+      });
+
+      surface.addEventListener("pointerup", () => {
+        panning = false;
+        $("lbStage").classList.remove("grabbing");
+      });
+
+      surface.addEventListener("dblclick", (e) => {
+        const rect = surface.getBoundingClientRect();
+        if (Math.abs(state.lbScale - 2) < 0.25) fitLightbox();
+        else zoomAtPoint(2, e.clientX - rect.left, e.clientY - rect.top);
+        syncWipeClipToTransform();
+      });
+    });
+  }
+
+  function stepTile(delta) {
+    if (!state.gridInfoA) return;
+    const total =
+      state.imgRunB && state.gridInfoB
+        ? Math.min(state.gridInfoA.count, state.gridInfoB.count)
+        : state.gridInfoA.count;
+    state.lbTileIdx = (state.lbTileIdx + delta + total) % total;
+    renderLightboxContent(false);
+  }
+
+  // --- Tab 4: Palette (Huegrid) ---
+  function syncHueSelectors() {
+    const sel = $("hueRunSelect");
+    sel.innerHTML = state.runs
+      .map((r) => `<option value="${r.name}">${r.short} — ${r.name}</option>`)
+      .join("");
+    if (!state.hueRun || !state.runs.some((r) => r.name === state.hueRun)) {
+      state.hueRun = state.runs.length ? state.runs[state.runs.length - 1].name : null;
+    }
+    sel.value = state.hueRun || "";
+  }
+
+  async function loadAndRenderHue() {
+    if (!state.hueRun) return;
+    $("hueStatus").textContent = "Computing hue histograms...";
+    try {
+      state.hueData = await apiJson(`/api/hue/${encodeURIComponent(state.group)}/${encodeURIComponent(state.hueRun)}`);
+      $("hueStatus").textContent = `${state.hueData.rows.length} entries cached`;
+      renderHueCharts();
+    } catch (e) {
+      $("hueStatus").textContent = `Error: ${e.message}`;
+    }
+  }
+
+  function renderHueCharts() {
+    const data = state.hueData;
+    if (!data || !data.rows || !data.rows.length) return;
+    const names = data.names;
+    const rows = data.rows;
+
+    const snapSel = $("hueSnapSelect");
+    const nonSub = rows.filter((r) => r.label !== "subset");
+    snapSel.innerHTML = nonSub.map((r) => `<option value="${r.label}">${r.label}</option>`).join("");
+    if (!state.hueSnap || !nonSub.some((r) => r.label === state.hueSnap)) {
+      state.hueSnap = nonSub.length ? nonSub[nonSub.length - 1].label : null;
+    }
+    snapSel.value = state.hueSnap || "";
+
+    // Stacked bar
+    const stackOpt = {
+      animation: false,
+      backgroundColor: "transparent",
+      tooltip: {
+        trigger: "axis",
+        axisPointer: { type: "shadow" },
+        backgroundColor: "rgba(40, 40, 40, 0.96)",
+        borderColor: "#665c54",
+        textStyle: { color: "#ebdbb2", fontSize: 11.5, fontFamily: "ui-monospace, monospace" },
+      },
+      legend: {
+        bottom: 2,
+        textStyle: { color: "#bdae93", fontSize: 10.5 },
+        itemWidth: 12,
+        itemHeight: 8,
+      },
+      grid: { left: 46, right: 16, top: 14, bottom: 48 },
+      xAxis: {
+        type: "category",
+        data: rows.map((r) => r.label),
+        axisLine: { lineStyle: { color: "#504945" } },
+        axisLabel: { color: "#bdae93", fontFamily: "ui-monospace, monospace", fontSize: 11 },
+      },
+      yAxis: {
+        type: "value",
+        name: "% area",
+        nameTextStyle: { color: "#928374", fontSize: 10.5 },
+        axisLabel: { color: "#a89984", fontFamily: "ui-monospace, monospace", fontSize: 10.5 },
+        splitLine: { lineStyle: { color: "#3c3836" } },
+      },
+      series: names.map((hn, bi) => ({
+        name: hn,
+        type: "bar",
+        stack: "hue",
+        emphasis: { focus: "series" },
+        itemStyle: { color: HUE_COLORS[bi] },
+        data: rows.map((r) => Number(r.bins[bi].toFixed(2))),
+      })),
+    };
+
+    const stackChart = ensureChart("hue-stack", $("chart-hue-stack"));
+    stackChart.setOption(stackOpt, true);
+    stackChart.off("click");
+    stackChart.on("click", (params) => {
+      if (params.name && params.name !== "subset") {
+        state.hueSnap = params.name;
+        snapSel.value = params.name;
+        renderHueDrift();
+      }
+    });
+    chartOptionsCache.set("hue-stack", { title: "Hue Mix (% of page area)", opt: stackOpt });
+
+    renderHueDrift();
+
+    // Table
+    $("hueTableWrap").innerHTML = `<table class="data-table">
+      <thead><tr>
+        <th>Snapshot</th>
+        ${names.map((n, i) => `<th><span class="swatch" style="background:${HUE_COLORS[i]}"></span>${n}</th>`).join("")}
+        <th>Total %</th>
+      </tr></thead>
+      <tbody>
+        ${rows
+          .map(
+            (r) => `<tr>
+              <td><strong>${r.label}</strong></td>
+              ${r.bins.map((v) => `<td>${v.toFixed(2)}</td>`).join("")}
+              <td><strong>${r.total.toFixed(1)}</strong></td>
+            </tr>`
+          )
+          .join("")}
+      </tbody>
+    </table>`;
+  }
+
+  function renderHueDrift() {
+    const data = state.hueData;
+    if (!data || !data.rows) return;
+    const baseRow = data.rows.find((r) => r.label === "subset") || data.rows.find((r) => r.label === "reals");
+    const targetRow = data.rows.find((r) => r.label === state.hueSnap);
+    if (!baseRow || !targetRow) return;
+
+    const deltas = data.names.map((_, i) => Number((targetRow.bins[i] - baseRow.bins[i]).toFixed(2)));
+    $("hueDriftTitle").textContent = `Hue Drift: ${targetRow.label} − ${baseRow.label} (Δ % pts)`;
+
+    const driftOpt = {
+      animation: false,
+      backgroundColor: "transparent",
+      tooltip: {
+        trigger: "axis",
+        axisPointer: { type: "shadow" },
+        backgroundColor: "rgba(40, 40, 40, 0.96)",
+        borderColor: "#665c54",
+        textStyle: { color: "#ebdbb2", fontSize: 11.5, fontFamily: "ui-monospace, monospace" },
+        valueFormatter: (v) => `${v >= 0 ? "+" : ""}${v.toFixed(2)} pp`,
+      },
+      grid: { left: 48, right: 16, top: 18, bottom: 38 },
+      xAxis: {
+        type: "category",
+        data: data.names,
+        axisLine: { lineStyle: { color: "#504945" } },
+        axisLabel: { color: "#bdae93", fontFamily: "ui-monospace, monospace", fontSize: 10.5, rotate: 25 },
+      },
+      yAxis: {
+        type: "value",
+        axisLabel: { color: "#a89984", fontFamily: "ui-monospace, monospace", fontSize: 10.5 },
+        splitLine: { lineStyle: { color: "#3c3836" } },
+      },
+      series: [
+        {
+          type: "bar",
+          data: deltas.map((d, i) => ({
+            value: d,
+            itemStyle: { color: HUE_COLORS[i], opacity: 0.9 },
+          })),
+          markLine: {
+            silent: true,
+            symbol: "none",
+            label: { show: false },
+            data: [{ yAxis: 0, lineStyle: { color: "#7c6f64" } }],
+          },
+        },
+      ],
+    };
+
+    ensureChart("hue-drift", $("chart-hue-drift")).setOption(driftOpt, true);
+    chartOptionsCache.set("hue-drift", { title: $("hueDriftTitle").textContent, opt: driftOpt });
+  }
+
+  // --- Expand Chart Modal ---
+  function openChartModal(id) {
+    const item = chartOptionsCache.get(id);
+    if (!item) return;
+    $("chartModalTitle").textContent = item.title;
+    $("chartModal").classList.add("open");
+    const body = $("chartModalBody");
+    if (modalChart) modalChart.dispose();
+    modalChart = echarts.init(body, null, { renderer: "canvas" });
+    const opt = JSON.parse(JSON.stringify(item.opt));
+    opt.dataZoom = [
+      { type: "inside", xAxisIndex: 0, filterMode: "none" },
+      { type: "slider", xAxisIndex: 0, bottom: 34, height: 18, borderColor: "#504945", fillerColor: "rgba(131,165,152,0.22)" },
+    ];
+    if (opt.grid) opt.grid.bottom = 86;
+    modalChart.setOption(opt, true);
+  }
+
+  function closeChartModal() {
+    $("chartModal").classList.remove("open");
+    if (modalChart) {
+      modalChart.dispose();
+      modalChart = null;
+    }
+  }
+
+  // --- Render dispatcher ---
+  function renderAll() {
+    if (state.activeTab === "scalars") renderScalars();
+    else if (state.activeTab === "dgap") renderDgap();
+    else if (state.activeTab === "images") renderImages();
+    else if (state.activeTab === "palette") loadAndRenderHue();
+    setTimeout(resizeVisibleCharts, 30);
+  }
+
+  // --- Event wiring ---
+  function bindEvents() {
+    $("toggleSidebarBtn").addEventListener("click", () => {
+      $("sidebar").classList.toggle("collapsed");
+      setTimeout(resizeVisibleCharts, 180);
+    });
+
+    $("groupSelect").addEventListener("change", (e) => loadGroup(e.target.value, true));
+
+    document.querySelectorAll(".nav-tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.activeTab = btn.dataset.tab;
+        document.querySelectorAll(".nav-tab").forEach((b) => b.classList.toggle("active", b === btn));
+        document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${state.activeTab}`));
+        renderAll();
+      });
+    });
+
+    $("refreshBtn").addEventListener("click", () => {
+      refreshGpu();
+      if (state.group) loadGroup(state.group, false);
+    });
+
+    $("autoRefreshSelect").addEventListener("change", (e) => {
+      state.autoRefreshSec = parseInt(e.target.value, 10) || 0;
+      if (state.autoRefreshTimer) clearInterval(state.autoRefreshTimer);
+      state.autoRefreshTimer = null;
+      if (state.autoRefreshSec > 0) {
+        state.autoRefreshTimer = setInterval(() => {
+          if (state.group) loadGroup(state.group, false);
+        }, state.autoRefreshSec * 1000);
+      }
+    });
+
+    $("runsAllBtn").addEventListener("click", () => {
+      state.selected = new Set(state.runs.map((r) => r.name));
+      renderSidebar();
+      renderAll();
+    });
+    $("runsNoneBtn").addEventListener("click", () => {
+      state.selected.clear();
+      renderSidebar();
+      renderAll();
+    });
+    $("runsRecentBtn").addEventListener("click", () => {
+      state.selected = new Set(state.runs.slice(-3).map((r) => r.name));
+      renderSidebar();
+      renderAll();
+    });
+    $("runFilterInput").addEventListener("input", (e) => {
+      state.runFilter = e.target.value;
+      renderSidebar();
+    });
+
+    $("smoothSlider").addEventListener("input", (e) => {
+      state.smoothing = parseFloat(e.target.value);
+      $("smoothVal").textContent = state.smoothing.toFixed(2);
+      if (state.activeTab === "scalars") renderScalars();
+    });
+
+    $("xAxisGroup").querySelectorAll("button").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.xAxis = b.dataset.x;
+        $("xAxisGroup").querySelectorAll("button").forEach((x) => x.classList.toggle("active", x === b));
+        if (state.activeTab === "scalars") renderScalars();
+      });
+    });
+
+    $("ignoreOutliersChk").addEventListener("change", (e) => {
+      state.clipOutliers = e.target.checked;
+      if (state.activeTab === "scalars") renderScalars();
+    });
+
+    $("toggleCompareBtn").addEventListener("click", () => {
+      state.compareVisible = !state.compareVisible;
+      $("toggleCompareBtn").textContent = state.compareVisible ? "Hide" : "Show";
+      renderCompareTable();
+    });
+
+    $("addCustomMetricBtn").addEventListener("click", () => {
+      const key = $("customMetricSelect").value;
+      if (!key) return;
+      const id = `custom_${key.replace(/[^a-zA-Z0-9]/g, "_")}`;
+      if (!state.customCharts.some((c) => c.id === id)) {
+        state.customCharts.push({ id, title: key, kind: "series", custom: true, keys: [{ key, label: key, dash: "solid" }] });
+        renderScalars();
+      }
+    });
+
+    // D-Gap controls
+    $("dgapModeGroup").querySelectorAll("button").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.dgapMode = b.dataset.mode;
+        $("dgapModeGroup").querySelectorAll("button").forEach((x) => x.classList.toggle("active", x === b));
+        renderDgap();
+      });
+    });
+    $("dgapRightChartGroup").querySelectorAll("button").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.dgapRight = b.dataset.right;
+        $("dgapRightChartGroup").querySelectorAll("button").forEach((x) => x.classList.toggle("active", x === b));
+        renderDgap();
+      });
+    });
+    $("runEvalBtn").addEventListener("click", triggerEval);
+    document.querySelectorAll("#tab-dgap [data-expand], #tab-palette [data-expand]").forEach((btn) => {
+      btn.addEventListener("click", () => openChartModal(btn.dataset.expand));
+    });
+
+    // Images controls
+    $("imgRunASelect").addEventListener("change", (e) => {
+      state.imgRunA = e.target.value;
+      syncSnapDropdown("A");
+      renderImages();
+    });
+    $("imgSnapASelect").addEventListener("change", (e) => {
+      state.imgSnapA = e.target.value;
+      renderImages();
+    });
+    $("snapAPrevBtn").addEventListener("click", () => stepSnap("A", -1));
+    $("snapANextBtn").addEventListener("click", () => stepSnap("A", 1));
+
+    $("imgRunBSelect").addEventListener("change", (e) => {
+      state.imgRunB = e.target.value;
+      syncSnapDropdown("B");
+      if (state.imgRunB && state.imgViewMode === "grid") {
+        state.imgViewMode = "pair";
+        $("imgViewModeGroup").querySelectorAll("button").forEach((x) => x.classList.toggle("active", x.dataset.view === "pair"));
+      }
+      renderImages();
+    });
+    $("imgSnapBSelect").addEventListener("change", (e) => {
+      state.imgSnapB = e.target.value;
+      renderImages();
+    });
+    $("snapBPrevBtn").addEventListener("click", () => stepSnap("B", -1));
+    $("snapBNextBtn").addEventListener("click", () => stepSnap("B", 1));
+
+    $("imgViewModeGroup").querySelectorAll("button").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.imgViewMode = b.dataset.view;
+        $("imgViewModeGroup").querySelectorAll("button").forEach((x) => x.classList.toggle("active", x === b));
+        renderImages();
+      });
+    });
+
+    $("imgColsSlider").addEventListener("input", (e) => {
+      state.imgCols = parseInt(e.target.value, 10);
+      $("imgColsVal").textContent = String(state.imgCols);
+      renderImages();
+    });
+
+    // Palette controls
+    $("hueRunSelect").addEventListener("change", (e) => {
+      state.hueRun = e.target.value;
+      state.hueSnap = null;
+      loadAndRenderHue();
+    });
+    $("hueSnapSelect").addEventListener("change", (e) => {
+      state.hueSnap = e.target.value;
+      renderHueDrift();
+    });
+
+    // Lightbox controls
+    $("lbClose").addEventListener("click", closeLightbox);
+    $("lbPrevTile").addEventListener("click", () => stepTile(-1));
+    $("lbNextTile").addEventListener("click", () => stepTile(1));
+    $("lbCompareMode").querySelectorAll("button").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.lbMode = b.dataset.lbmode;
+        syncLbModeButtons();
+        renderLightboxContent(true);
+      });
+    });
+    document.querySelectorAll("#lightbox [data-zoom]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const z = btn.dataset.zoom;
+        if (z === "fit") fitLightbox();
+        else setLightboxZoom(parseFloat(z));
+        syncWipeClipToTransform();
+      });
+    });
+    $("lbPixelBtn").addEventListener("click", () => {
+      state.lbPixelated = !state.lbPixelated;
+      $("lbPixelBtn").classList.toggle("btn-active", state.lbPixelated);
+      $("lbStage").classList.toggle("lb-pixelated", state.lbPixelated);
+    });
+
+    // Chart modal
+    $("chartModalClose").addEventListener("click", closeChartModal);
+    $("chartModal").addEventListener("click", (e) => {
+      if (e.target === $("chartModal")) closeChartModal();
+    });
+
+    // Global keyboard shortcuts
+    window.addEventListener("keydown", (e) => {
+      if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+      if (e.key === "Escape") {
+        if (state.lbOpen) closeLightbox();
+        if ($("chartModal").classList.contains("open")) closeChartModal();
+        return;
+      }
+      if (!state.lbOpen) return;
+
+      if (e.key === "ArrowLeft") { e.preventDefault(); stepTile(-1); }
+      else if (e.key === "ArrowRight") { e.preventDefault(); stepTile(1); }
+      else if (e.key === "[") { e.preventDefault(); stepSnap("A", -1); }
+      else if (e.key === "]") { e.preventDefault(); stepSnap("A", 1); }
+      else if (e.key === "0") { e.preventDefault(); fitLightbox(); syncWipeClipToTransform(); }
+      else if (e.key === "1") { e.preventDefault(); setLightboxZoom(1); syncWipeClipToTransform(); }
+      else if (e.key === "=" || e.key === "+") { e.preventDefault(); setLightboxZoom(state.lbScale * 1.3); syncWipeClipToTransform(); }
+      else if (e.key === "-") { e.preventDefault(); setLightboxZoom(state.lbScale / 1.3); syncWipeClipToTransform(); }
+      else if (e.code === "Space" && state.lbMode === "single" && state.imgRunB && state.imgSnapB && !state.lbPeekingB) {
+        e.preventDefault();
+        state.lbPeekingB = true;
+        const a = $("lbImgA"), b = $("lbImgB"), tag = $("lbSingleTag");
+        if (a && b) { a.style.display = "none"; b.style.display = "block"; }
+        if (tag) {
+          const runB = getRunByName(state.imgRunB);
+          tag.textContent = `B: ${runB ? runB.short : ""} / ${state.imgSnapB}`;
+        }
+      }
+    });
+
+    window.addEventListener("keyup", (e) => {
+      if (!state.lbOpen) return;
+      if (e.code === "Space" && state.lbPeekingB) {
+        state.lbPeekingB = false;
+        const a = $("lbImgA"), b = $("lbImgB"), tag = $("lbSingleTag");
+        if (a && b) { a.style.display = "block"; b.style.display = "none"; }
+        if (tag) {
+          const runA = getRunByName(state.imgRunA);
+          tag.textContent = `A: ${runA ? runA.short : ""} / ${state.imgSnapA}`;
+        }
+      }
+    });
+
+    window.addEventListener("resize", () => {
+      resizeVisibleCharts();
+      if (state.lbOpen) syncWipeClipToTransform();
+    });
+  }
+
+  // --- Boot ---
+  async function boot() {
+    bindEvents();
+    await Promise.all([loadGroups(), refreshGpu(), pollEvalStatus()]);
+    setInterval(refreshGpu, 5000);
+  }
+
+  boot();
+})();

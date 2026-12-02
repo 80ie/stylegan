@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>StyleGAN Dashboard</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/vendor/echarts.min.js"></script>
+</head>
+<body>
+<div class="app-shell">
+  <!-- Top navigation bar -->
+  <header class="topbar">
+    <button id="toggleSidebarBtn" class="btn btn-icon" title="Toggle sidebar">☰</button>
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <span>StyleGAN</span>
+    </div>
+
+    <select id="groupSelect" title="Run group"></select>
+
+    <nav class="nav-tabs" role="tablist">
+      <button class="nav-tab active" data-tab="scalars">Scalars</button>
+      <button class="nav-tab" data-tab="dgap">D Generalization</button>
+      <button class="nav-tab" data-tab="images">Images &amp; Zoom</button>
+      <button class="nav-tab" data-tab="palette">Palette</button>
+    </nav>
+
+    <div class="topbar-spacer"></div>
+
+    <div id="gpuStrip" class="gpu-strip"></div>
+
+    <div class="ctrl-group">
+      <select id="autoRefreshSelect" title="Auto-refresh interval">
+        <option value="0">Refresh: Off</option>
+        <option value="15">Refresh: 15s</option>
+        <option value="60">Refresh: 60s</option>
+      </select>
+      <button id="refreshBtn" class="btn btn-sm">↻ Refresh</button>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <!-- Left Sidebar -->
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-head">
+        <div class="sidebar-row">
+          <span class="sidebar-title">Runs</span>
+          <div class="topbar-spacer"></div>
+          <button id="runsAllBtn" class="btn btn-sm">All</button>
+          <button id="runsNoneBtn" class="btn btn-sm">None</button>
+          <button id="runsRecentBtn" class="btn btn-sm">Last 3</button>
+        </div>
+        <input id="runFilterInput" type="text" placeholder="Filter runs (e.g. gamma40, 00004)...">
+      </div>
+
+      <div id="runList" class="run-list"></div>
+
+      <div class="sidebar-foot">
+        <div class="control-line">
+          <span>Smoothing</span>
+          <input id="smoothSlider" type="range" min="0" max="0.95" step="0.05" value="0">
+          <span id="smoothVal" class="mono">0.00</span>
+        </div>
+        <div class="control-line">
+          <span>X-Axis</span>
+          <div class="segmented" id="xAxisGroup">
+            <button data-x="kimg" class="active">kimg</button>
+            <button data-x="hours">hours</button>
+            <button data-x="tick">tick</button>
+          </div>
+        </div>
+        <div class="control-line">
+          <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+            <input id="ignoreOutliersChk" type="checkbox" checked>
+            <span>Clip tick-0 outliers</span>
+          </label>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main workspace -->
+    <main class="main">
+      <!-- TAB 1: SCALARS -->
+      <section id="tab-scalars" class="tab-panel active">
+        <div class="card mb-12">
+          <div class="card-head">
+            <div class="card-title">
+              <span>Run Comparison</span>
+              <span class="card-subtitle">Highlighted cells differ across selected runs</span>
+            </div>
+            <button id="toggleCompareBtn" class="btn btn-sm">Hide</button>
+          </div>
+          <div id="compareTableWrap" class="table-wrap"></div>
+        </div>
+
+        <div id="scalarGrid" class="chart-grid"></div>
+
+        <div class="toolbar-card" style="margin-top:12px;">
+          <span class="field">
+            <span>Add metric from stats.jsonl:</span>
+            <select id="customMetricSelect"></select>
+          </span>
+          <button id="addCustomMetricBtn" class="btn btn-sm">+ Pin Chart</button>
+        </div>
+      </section>
+
+      <!-- TAB 2: D GENERALIZATION -->
+      <section id="tab-dgap" class="tab-panel">
+        <div class="toolbar-card">
+          <div class="segmented" id="dgapModeGroup">
+            <button data-mode="noaug" class="active">Clean (p=0)</button>
+            <button data-mode="aug">Saved Aug</button>
+          </div>
+          <div class="segmented" id="dgapRightChartGroup">
+            <button data-right="gap" class="active">Memorization Gap</button>
+            <button data-right="sign">Real Signs</button>
+          </div>
+          <div class="topbar-spacer"></div>
+          <span class="field">
+            <span>Target:</span>
+            <select id="evalTargetSelect"></select>
+          </span>
+          <span class="field">
+            <span>GPU:</span>
+            <select id="evalGpuSelect">
+              <option value="1" selected>GPU 1</option>
+              <option value="0">GPU 0</option>
+            </select>
+          </span>
+          <button id="runEvalBtn" class="btn btn-primary btn-sm">▶ Evaluate Missing Snapshots</button>
+        </div>
+
+        <div id="evalLogBox" class="eval-log" style="display:none;"></div>
+
+        <div class="chart-grid mb-12">
+          <div class="card">
+            <div class="card-head">
+              <div class="card-title">
+                <span>D Logits</span>
+                <span class="card-subtitle">train (solid) · near_unseen (dotted) · fake (dashed)</span>
+              </div>
+              <button class="btn btn-sm" data-expand="dgap-logits">⤢</button>
+            </div>
+            <div id="chart-dgap-logits" class="chart-box tall"></div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <div class="card-title">
+                <span id="dgapRightTitle">Memorization Gap: D(train) − D(near_unseen)</span>
+                <span class="card-subtitle">near 0 = generalizing · rising = memorizing</span>
+              </div>
+              <button class="btn btn-sm" data-expand="dgap-gap">⤢</button>
+            </div>
+            <div id="chart-dgap-gap" class="chart-box tall"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title">Evaluated Snapshots (eval-d-gap.jsonl)</div>
+          </div>
+          <div id="dgapTableWrap" class="table-wrap"></div>
+        </div>
+      </section>
+
+      <!-- TAB 3: IMAGES & ZOOM -->
+      <section id="tab-images" class="tab-panel">
+        <div class="toolbar-card">
+          <span class="field">
+            <strong>A:</strong>
+            <select id="imgRunASelect"></select>
+            <button id="snapAPrevBtn" class="btn btn-sm btn-icon" title="Previous snapshot">◀</button>
+            <select id="imgSnapASelect"></select>
+            <button id="snapANextBtn" class="btn btn-sm btn-icon" title="Next snapshot">▶</button>
+          </span>
+
+          <span class="field">
+            <strong>B:</strong>
+            <select id="imgRunBSelect"></select>
+            <button id="snapBPrevBtn" class="btn btn-sm btn-icon" title="Previous snapshot">◀</button>
+            <select id="imgSnapBSelect"></select>
+            <button id="snapBNextBtn" class="btn btn-sm btn-icon" title="Next snapshot">▶</button>
+          </span>
+
+          <div class="segmented" id="imgViewModeGroup">
+            <button data-view="grid" class="active">Grid</button>
+            <button data-view="pair">Side-by-Side</button>
+            <button data-view="wipe">Wipe</button>
+          </div>
+
+          <span class="field">
+            <span>Cols:</span>
+            <input id="imgColsSlider" type="range" min="2" max="7" step="1" value="4" style="width:76px;">
+            <span id="imgColsVal" class="mono">4</span>
+          </span>
+
+          <div class="topbar-spacer"></div>
+          <span id="imgGridInfo" class="mono" style="font-size:11.5px;color:var(--text-muted);"></span>
+        </div>
+
+        <div id="imgGrid" class="img-grid"></div>
+      </section>
+
+      <!-- TAB 4: PALETTE (HUEGRID) -->
+      <section id="tab-palette" class="tab-panel">
+        <div class="toolbar-card">
+          <span class="field">
+            <span>Run:</span>
+            <select id="hueRunSelect"></select>
+          </span>
+          <span class="field">
+            <span>Drift snapshot vs subset:</span>
+            <select id="hueSnapSelect"></select>
+          </span>
+          <span id="hueStatus" class="mono" style="font-size:11.5px;color:var(--text-muted);"></span>
+        </div>
+
+        <div class="chart-grid mb-12">
+          <div class="card">
+            <div class="card-head">
+              <div class="card-title">
+                <span>Hue Mix (% of page area, white-balanced)</span>
+                <span class="card-subtitle">click any bar to inspect drift</span>
+              </div>
+              <button class="btn btn-sm" data-expand="hue-stack">⤢</button>
+            </div>
+            <div id="chart-hue-stack" class="chart-box tall"></div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <div class="card-title">
+                <span id="hueDriftTitle">Hue Drift vs Subset (Δ percentage points)</span>
+              </div>
+              <button class="btn btn-sm" data-expand="hue-drift">⤢</button>
+            </div>
+            <div id="chart-hue-drift" class="chart-box tall"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title">Hue Breakdown Table (%)</div>
+          </div>
+          <div id="hueTableWrap" class="table-wrap"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<!-- Chart Expand Modal -->
+<div id="chartModal" class="modal-backdrop">
+  <div class="modal-bar">
+    <strong id="chartModalTitle"></strong>
+    <div class="topbar-spacer"></div>
+    <button id="chartModalClose" class="btn btn-sm">✕ Close (Esc)</button>
+  </div>
+  <div id="chartModalBody" class="chart-modal-box"></div>
+</div>
+
+<!-- Full-Resolution Interactive Image Zoom Lightbox -->
+<div id="lightbox" class="modal-backdrop">
+  <div class="modal-bar">
+    <button id="lbPrevTile" class="btn btn-sm btn-icon" title="Previous tile (←)">◀</button>
+    <span id="lbTitle" class="mono" style="font-weight:600;"></span>
+    <button id="lbNextTile" class="btn btn-sm btn-icon" title="Next tile (→)">▶</button>
+
+    <span id="lbSnapBadge" class="mono" style="font-size:11.5px;color:var(--text-dim);"></span>
+
+    <div class="topbar-spacer"></div>
+
+    <div class="segmented" id="lbCompareMode" style="display:none;">
+      <button data-lbmode="single" class="active">Single (Space=B)</button>
+      <button data-lbmode="wipe">Split Wipe</button>
+      <button data-lbmode="sync">Synced A|B</button>
+    </div>
+
+    <div class="ctrl-group">
+      <button class="btn btn-sm" data-zoom="fit">Fit</button>
+      <button class="btn btn-sm" data-zoom="1">1:1</button>
+      <button class="btn btn-sm" data-zoom="2">2×</button>
+      <button class="btn btn-sm" data-zoom="4">4×</button>
+      <span id="lbZoomReadout" class="mono" style="min-width:46px;text-align:right;font-size:11.5px;color:var(--text-dim);">100%</span>
+    </div>
+
+    <button id="lbPixelBtn" class="btn btn-sm" title="Toggle nearest-neighbor pixelated zoom">Pixelated</button>
+    <button id="lbClose" class="btn btn-sm">✕ Close</button>
+  </div>
+
+  <div id="lbStage" class="lightbox-stage"></div>
+
+  <div class="lb-hint">
+    <span><span class="kbd">Wheel</span> zoom at cursor</span>
+    <span><span class="kbd">Drag</span> pan</span>
+    <span><span class="kbd">←</span>/<span class="kbd">→</span> prev/next tile</span>
+    <span><span class="kbd">[</span>/<span class="kbd">]</span> prev/next snapshot</span>
+    <span><span class="kbd">Space</span> hold to peek B</span>
+    <span><span class="kbd">0</span> fit · <span class="kbd">1</span> 1:1 · <span class="kbd">Esc</span> close</span>
+  </div>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>
