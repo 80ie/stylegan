@@ -138,7 +138,7 @@ def parse_comma_separated_list(s):
 @click.option('--index-file',   help='JSON list of dataset indices to use (repeats oversample)', metavar='JSON', type=str)
 @click.option('--mirror',       help='Enable dataset x-flips', metavar='BOOL',                  type=bool, default=False, show_default=True)
 @click.option('--aug',          help='Augmentation mode',                                       type=click.Choice(['noaug', 'ada', 'fixed']), default='ada', show_default=True)
-@click.option('--aug-pipe',     help='Augmentation category preset',                            type=click.Choice(['bgc', 'bg', 'bgc-safe', 'bgc-norot', 'bg-norot', 'bgcfnc-norot']), default='bgc', show_default=True)
+@click.option('--aug-pipe',     help='Augmentation category preset',                            type=click.Choice(['bgc', 'bg', 'bgc-safe', 'bgc-norot', 'bg-norot', 'bgcfnc-norot', 'bgfnc-norot']), default='bgc', show_default=True)
 @click.option('--resume',       help='Resume from given network pickle', metavar='[PATH|URL]',  type=str)
 @click.option('--resume-kimg',  help='Cumulative kimg of the --resume snapshot', metavar='INT', type=click.IntRange(min=0), default=0, show_default=True)
 @click.option('--freezed',      help='Freeze first layers of D', metavar='INT',                 type=click.IntRange(min=0), default=0, show_default=True)
@@ -271,6 +271,7 @@ def main(**kwargs):
             'bgc-norot':    dict(xflip=1, xint=1, scale=1, aniso=1, xfrac=1, brightness=1, contrast=1, hue=1, saturation=1),
             'bg-norot':     dict(xflip=1, xint=1, scale=1, aniso=1, xfrac=1),
             'bgcfnc-norot': dict(xflip=1, xint=1, scale=1, aniso=1, xfrac=1, brightness=1, contrast=1, hue=1, saturation=1, imgfilter=1, noise=1, cutout=1),
+            'bgfnc-norot':  dict(xflip=1, xint=1, scale=1, aniso=1, xfrac=1, imgfilter=1, noise=1, cutout=1), # No hue/saturation: they leak into colour at high p.
         }
         c.augment_kwargs = dnnlib.EasyDict(class_name='training.augment.AugmentPipe', **aug_presets[opts.aug_pipe])
         if opts.aug == 'ada':
