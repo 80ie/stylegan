@@ -1506,6 +1506,8 @@
     tiles: new Set([0]),
     tilesAllPending: false,
     tileSrc: null, // { key, run, snap, info }
+    boxes: new Map(), // "group|run" -> [x0, y0, x1, y1, ref] from reals.png, or null
+    boxLoading: new Set(),
     running: false,
     wasRunning: false,
     polling: null,
@@ -1576,6 +1578,44 @@
     return (r && r.opts.resolution) || 1024;
   }
 
+  async function fetchBox(key, runName) {
+    if (vid.boxLoading.has(key)) return;
+    vid.boxLoading.add(key);
+    let box = null;
+    const r = getRunByName(runName);
+    if (r && r.images.some((im) => im.kind === "reals")) {
+      try {
+        const info = await apiJson(`/api/grid_info/${encodeURIComponent(state.group)}/${encodeURIComponent(runName)}/reals.png?box=1`);
+        box = [...info.content_box, info.tile_size];
+      } catch (_) {}
+    }
+    vid.boxes.set(key, box);
+    vid.boxLoading.delete(key);
+    renderVidEstimate();
+  }
+
+  function barsBox(runNames) {
+    // Mirrors make_video.bars_box; undefined while a run's box is still loading.
+    const boxes = [];
+    let pending = false;
+    for (const name of new Set(runNames)) {
+      const key = `${state.group}|${name}`;
+      if (!vid.boxes.has(key)) {
+        fetchBox(key, name);
+        pending = true;
+      } else if (vid.boxes.get(key)) boxes.push(vid.boxes.get(key));
+    }
+    if (pending) return undefined;
+    if (!boxes.length) return null;
+    const pick = (i, f) => f(...boxes.map((b) => b[i]));
+    return [pick(0, Math.min), pick(1, Math.min), pick(2, Math.max), pick(3, Math.max), boxes[0][4]];
+  }
+
+  function tileDims(ts, box) {
+    // [h, w] per tile, as make_video.tile_dims.
+    return box ? [Math.floor((ts * (box[3] - box[1])) / box[4]), Math.floor((ts * (box[2] - box[0])) / box[4])] : [ts, ts];
+  }
+
   function tlSnapshots() {
     // Mirrors make_video.timelapse_snapshots: a run resumed from the previous selected run
     // continues from its resume kimg, and the parent stops there.
@@ -1624,9 +1664,12 @@
         note = `${keys} keyframes per tile`;
       }
       const ts = Number(p.tile_size) || nativeRes(splitSnap(vid.snaps[0])[0]);
+      const box = p.crop_bars ? barsBox(vid.snaps.map((k) => splitSnap(k)[0])) : null;
+      if (box === undefined) return { params: p, frames, fps, note: "measuring bars…" };
+      const [th, tw] = tileDims(ts, box);
       const n = vid.snaps.length;
       const lh = p.label ? Math.max(20, Math.floor(ts / 16)) : 0;
-      return { params: p, frames, fps, note, width: n * grid[0] * ts + 8 * (n - 1), height: grid[1] * ts + lh };
+      return { params: p, frames, fps, note, width: n * grid[0] * tw + 8 * (n - 1), height: grid[1] * th + lh };
     }
 
     if (!vid.tlRuns || !vid.tlRuns.size) return { error: "Pick at least one run." };
@@ -1641,11 +1684,14 @@
     const nt = vid.tiles.size;
     const cols = Math.min(nt, p.cols || (all ? info.cols : Math.ceil(Math.sqrt(nt))));
     const ts = Number(p.tile_size) || nativeRes(snaps[0].run.name);
-    const lh = p.label ? Math.max(20, Math.floor(ts / 16)) : 0;
     const tiles = all ? "all" : [...vid.tiles].sort((a, b) => a - b).join(",");
+    const box = p.crop_bars ? barsBox(snaps.map((s) => s.run.name)) : null;
+    if (box === undefined) return { params: { ...p, tiles }, frames, fps, note: "measuring bars…" };
+    const [th, tw] = tileDims(ts, box);
+    const lh = p.label ? Math.max(20, Math.floor(ts / 16)) : 0;
     return {
       params: { ...p, tiles }, frames, fps, note: `${snaps.length} snapshot${snaps.length === 1 ? "" : "s"}`,
-      width: cols * ts, height: Math.ceil(nt / cols) * ts + lh,
+      width: cols * tw, height: Math.ceil(nt / cols) * th + lh,
     };
   }
 
@@ -1658,9 +1704,14 @@
       $("vidEstimate").textContent = "";
       return;
     }
+    const secs = `${plan.frames} frames · ${(plan.frames / plan.fps).toFixed(1)} s`;
+    if (plan.width == null) {
+      $("vidEstimate").textContent = `${secs} · ${plan.note}`;
+      return;
+    }
     const w = plan.width + (plan.width % 2);
     const h = plan.height + (plan.height % 2);
-    $("vidEstimate").textContent = `${plan.frames} frames · ${(plan.frames / plan.fps).toFixed(1)} s · ${w}×${h} · ${plan.note}`;
+    $("vidEstimate").textContent = `${secs} · ${w}×${h} · ${plan.note}`;
   }
 
   function setVidMode(mode) {

@@ -31,7 +31,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import numpy as np
 from PIL import Image
 
-from tilecache import OUTPUTS_ROOT, ROOT, RUNS_ROOT, grid_tiles, safe_join, tile_path
+from tilecache import OUTPUTS_ROOT, ROOT, RUNS_ROOT, content_box, grid_tiles, safe_join, tile_path
 
 SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 UI_ROOT = os.path.join(SCRIPTS, "dashboard_ui")
@@ -399,7 +399,7 @@ class Job:
 EVAL_JOB = Job()
 VIDEO_JOB = Job()
 
-VIDEO_COMMON = {"tile_size": int, "fps": float, "crf": int, "label": bool}
+VIDEO_COMMON = {"tile_size": int, "fps": float, "crf": int, "label": bool, "crop_bars": bool}
 VIDEO_PARAMS = {
     "walk": {
         "seeds": str, "grid": str, "path": str, "interp": str, "space": str, "sec_per_key": float,
@@ -611,15 +611,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 if not parts:
                     return self.send_json({"error": "bad path"}, HTTPStatus.BAD_REQUEST)
                 meta = grid_tiles(*parts)
-                return self.send_json({
-                    "width": meta["width"],
-                    "height": meta["height"],
-                    "tile_size": meta["tile_size"],
-                    "cols": meta["cols"],
-                    "rows": meta["rows"],
-                    "count": meta["count"],
-                    "mtime": meta["src_mtime"],
-                })
+                info = {k: meta[k] for k in ("width", "height", "tile_size", "cols", "rows", "count")}
+                info["mtime"] = meta["src_mtime"]
+                if qs.get("box"):
+                    info["content_box"] = content_box(meta)
+                return self.send_json(info)
 
             if path.startswith("/api/tile/"):
                 parts = self.grid_path_parts(path, "/api/tile/")

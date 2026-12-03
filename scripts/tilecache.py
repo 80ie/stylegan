@@ -10,6 +10,7 @@ import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
+import numpy as np
 from PIL import Image
 
 Image.MAX_IMAGE_PIXELS = None
@@ -125,3 +126,18 @@ def grid_tiles(group: str, run: str, fname: str) -> dict:
         meta = _read_meta(out_dir, mtime) or _build(src, out_dir, mtime, tile_size_for(run_dir))
     _META[key] = meta
     return meta
+
+
+def content_box(meta: dict, threshold: int = 8) -> list[int]:
+    """[x0, y0, x1, y1] (tile px) bounding non-black pixels across all tiles; memoized in meta."""
+    if "content_box" not in meta:
+        def mask(i):
+            with Image.open(tile_path(meta, i)) as im:
+                return np.asarray(im.convert("RGB")).max(axis=2) > threshold
+        cols = rows = False
+        for m in _POOL.map(mask, range(meta["count"])):
+            cols, rows = cols | m.any(axis=0), rows | m.any(axis=1)
+        xs, ys = np.flatnonzero(cols), np.flatnonzero(rows)
+        n = meta["tile_size"]
+        meta["content_box"] = [int(xs[0]), int(ys[0]), int(xs[-1]) + 1, int(ys[-1]) + 1] if len(xs) else [0, 0, n, n]
+    return meta["content_box"]

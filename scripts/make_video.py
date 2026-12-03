@@ -26,7 +26,7 @@ import time
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from tilecache import OUTPUTS_ROOT, ROOT, RUNS_ROOT, grid_tiles, load_opts, safe_join, tile_path
+from tilecache import OUTPUTS_ROOT, ROOT, RUNS_ROOT, content_box, grid_tiles, load_opts, safe_join, tile_path
 
 BG = (29, 32, 33)
 FG = (235, 219, 178)
@@ -70,15 +70,48 @@ def label_bar(width: int, height: int, text: str) -> np.ndarray:
 
 
 def layout(tiles: np.ndarray, cols: int) -> np.ndarray:
-    """[N, s, s, 3] -> [rows*s, cols*s, 3], unused cells left as background."""
-    n, s = tiles.shape[0], tiles.shape[1]
+    """[N, h, w, 3] -> [rows*h, cols*w, 3], unused cells left as background."""
+    n, h, w = tiles.shape[:3]
     rows = math.ceil(n / cols)
-    out = np.empty((rows * s, cols * s, 3), np.uint8)
+    out = np.empty((rows * h, cols * w, 3), np.uint8)
     out[:] = BG
     for i, t in enumerate(tiles):
         r, c = divmod(i, cols)
-        out[r * s:(r + 1) * s, c * s:(c + 1) * s] = t
+        out[r * h:(r + 1) * h, c * w:(c + 1) * w] = t
     return out
+
+
+def bars_box(group: str, runs, enabled: bool):
+    """(x0, y0, x1, y1, ref_px): union of the runs' reals.png content boxes, or None for no crop.
+    Measured on reals since fakes' bars are noisy; one fixed box keeps the frame steady."""
+    if not enabled:
+        return None
+    boxes = []
+    for run in sorted(set(runs)):
+        try:
+            meta = grid_tiles(group, run, "reals.png")
+        except FileNotFoundError:
+            continue
+        boxes.append((*content_box(meta), meta["tile_size"]))
+    if not boxes:
+        print("[warn] no reals.png in the selected runs; not cropping bars", flush=True)
+        return None
+    box = (min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes), boxes[0][4])
+    print(f"[info] cropping bars: x {box[0]}-{box[2]}, y {box[1]}-{box[3]} of {box[4]}px", flush=True)
+    return box
+
+
+def crop_px(box, n: int) -> tuple[int, int, int, int]:
+    x0, y0, x1, y1, ref = box
+    return x0 * n // ref, y0 * n // ref, x1 * n // ref, y1 * n // ref
+
+
+def tile_dims(ts: int, box) -> tuple[int, int]:
+    """Output (h, w) of one tile: ts per uncropped tile, minus the bars."""
+    if not box:
+        return ts, ts
+    x0, y0, x1, y1, ref = box
+    return ts * (y1 - y0) // ref, ts * (x1 - x0) // ref
 
 
 class Mp4Writer:
@@ -195,9 +228,11 @@ def run_walk(args) -> dict:
             ]
 
     ts = args.tile_size or Gs[0].img_resolution
+    box = bars_box(args.group, [s["run"] for s in snaps], args.crop_bars)
+    th, tw = tile_dims(ts, box)
     label_h = max(20, ts // 16) if args.label else 0
     gap = 8 if len(Gs) > 1 else 0
-    panel_w, panel_h = gw * ts, gh * ts + label_h
+    panel_w, panel_h = gw * tw, gh * th + label_h
     width = len(Gs) * panel_w + gap * (len(Gs) - 1)
     labels = [
         label_bar(panel_w, label_h, f"{short_name(s['run'])} · {s['kimg']} kimg") if label_h else None for s in snaps
@@ -206,16 +241,19 @@ def run_walk(args) -> dict:
 
     def render(G, gi, f):
         if args.path == "circle":
-            th = 2 * math.pi * f / n_frames
-            ws = G.mapping(za * math.cos(th) + zb * math.sin(th), None, truncation_psi=args.psi, truncation_cutoff=args.trunc_cutoff)
+            ang = 2 * math.pi * f / n_frames
+            ws = G.mapping(za * math.cos(ang) + zb * math.sin(ang), None, truncation_psi=args.psi, truncation_cutoff=args.trunc_cutoff)
         elif args.space == "w":
             ws = interp_keys(w_keys[gi], f / frames_per_key, args.interp).unsqueeze(1).repeat(1, G.num_ws, 1)
         else:
             z = interp_keys(z_keys, f / frames_per_key, args.interp)
             ws = G.mapping(z, None, truncation_psi=args.psi, truncation_cutoff=args.trunc_cutoff)
         imgs = torch.cat([G.synthesis(w, noise_mode=args.noise) for w in ws.split(8)])
-        if imgs.shape[-1] != ts:
-            imgs = F.interpolate(imgs, size=(ts, ts), mode="area" if ts < imgs.shape[-1] else "bilinear")
+        if box:
+            x0, y0, x1, y1 = crop_px(box, imgs.shape[-1])
+            imgs = imgs[..., y0:y1, x0:x1]
+        if tuple(imgs.shape[-2:]) != (th, tw):
+            imgs = F.interpolate(imgs, size=(th, tw), mode="area" if tw < imgs.shape[-1] else "bilinear")
         imgs = (imgs * 127.5 + 128).clamp(0, 255).to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
         return layout(imgs, gw)
 
@@ -279,9 +317,11 @@ def run_timelapse(args) -> dict:
     cols = args.cols or (first["cols"] if len(tiles) == first["count"] else math.ceil(math.sqrt(len(tiles))))
     cols = min(cols, len(tiles))
     ts = args.tile_size or first["tile_size"]
+    box = bars_box(args.group, [s["run"] for s in snaps], args.crop_bars)
+    th, tw = tile_dims(ts, box)
     rows = math.ceil(len(tiles) / cols)
     label_h = max(20, ts // 16) if args.label else 0
-    width, height = cols * ts, rows * ts + label_h
+    width, height = cols * tw, rows * th + label_h
 
     fps = args.fps
     hold, xfade = max(1, args.hold), max(0, args.xfade)
@@ -296,8 +336,10 @@ def run_timelapse(args) -> dict:
         for t in tiles:
             with Image.open(tile_path(meta, t)) as im:
                 im = im.convert("RGB")
-                if im.width != ts:
-                    im = im.resize((ts, ts), Image.Resampling.LANCZOS)
+                if box:
+                    im = im.crop(crop_px(box, im.width))
+                if im.size != (tw, th):
+                    im = im.resize((tw, th), Image.Resampling.LANCZOS)
                 imgs.append(np.asarray(im))
         frame = layout(np.stack(imgs), cols)
         if label_h:
@@ -339,6 +381,8 @@ def main():
         p.add_argument("--fps", type=float, default=30)
         p.add_argument("--crf", type=int, default=18, help="libx264 CRF, lower = better (default 18)")
         p.add_argument("--label", action=argparse.BooleanOptionalAction, default=True, help="Run/kimg label bar")
+        p.add_argument("--crop-bars", action=argparse.BooleanOptionalAction, default=True,
+                       help="Crop black borders, measured on the runs' reals.png (default on)")
         p.add_argument("--name", help="Output basename (default: timestamp + description)")
 
     w = sub.add_parser("walk", help="Latent walk through network snapshots (GPU)")
