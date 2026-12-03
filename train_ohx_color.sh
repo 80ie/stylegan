@@ -10,11 +10,12 @@ export INDEX_FILE="${INDEX_FILE:-$ROOT_DIR/datasets/subsets/ohx-color-weighted.j
 export BASE_PKL="${BASE_PKL:-$ROOT_DIR/models/ohx-stylegan2-000940.pkl}"
 export RESUME_KIMG="${RESUME_KIMG:-auto}"
 export GAMMA="${GAMMA:-40}"
-export FREEZED="${FREEZED:-16}"  # D blocks 1024..64px: features already learned on these pages.
+export FREEZED="${FREEZED:-10}"  # D blocks 1024..256px frozen; 128px and below adapt to colour pages.
 export GLR="${GLR:-0.001}"
 export DLR="${DLR:-0.001}"
 export EMA_KIMG="${EMA_KIMG:-20}"
-export AUG="${AUG:-ada}"
+export AUG="${AUG:-fixed}"  # ADA reads the honest real/fake gap as D overfitting; check scripts/eval_d_gap.py instead.
+export AUG_P="${AUG_P:-0.55}"  # 0.45 (run 00005) let D start memorizing by 1180 kimg.
 export AUG_PIPE="${AUG_PIPE:-bgfnc-norot}"  # Hue/sat aug at p=0.85 collapsed the palette.
 export ADA_TARGET="${ADA_TARGET:-0.7}"
 export SNAP="${SNAP:-10}"
