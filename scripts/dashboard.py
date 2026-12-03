@@ -365,13 +365,19 @@ def query_gpus() -> dict:
             for line in p.stdout.strip().splitlines():
                 parts = [s.strip() for s in line.split(",")]
                 if len(parts) >= 6:
+                    # Newer drivers report fractional temps ("73.40") and "[N/A]" on some fields.
+                    def num(s):
+                        try:
+                            return round(float(s))
+                        except ValueError:
+                            return None
                     data.append({
                         "index": int(parts[0]),
                         "name": parts[1].replace("NVIDIA GeForce ", ""),
-                        "mem_used": int(parts[2]),
-                        "mem_total": int(parts[3]),
-                        "util": int(parts[4]),
-                        "temp": int(parts[5]),
+                        "mem_used": num(parts[2]),
+                        "mem_total": num(parts[3]),
+                        "util": num(parts[4]),
+                        "temp": num(parts[5]),
                     })
         else:
             error = (p.stderr or p.stdout).strip().splitlines()[0] if (p.stderr or p.stdout).strip() else "nvidia-smi failed"

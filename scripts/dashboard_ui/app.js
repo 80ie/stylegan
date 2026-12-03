@@ -268,11 +268,11 @@
       strip.innerHTML = (data.gpus || [])
         .map((g) => {
           const cls = g.util >= 80 ? "hot" : g.util >= 25 ? "busy" : "";
-          const gbU = (g.mem_used / 1024).toFixed(1);
-          const gbT = (g.mem_total / 1024).toFixed(0);
-          return `<div class="gpu-pill ${cls}" title="GPU ${g.index}: ${g.name} (${g.temp}°C)">
+          const gbU = g.mem_used == null ? "?" : (g.mem_used / 1024).toFixed(1);
+          const gbT = g.mem_total == null ? "?" : (g.mem_total / 1024).toFixed(0);
+          return `<div class="gpu-pill ${cls}" title="GPU ${g.index}: ${g.name} (${g.temp ?? "?"}°C)">
             <span class="dot"></span>
-            <span>GPU${g.index} ${g.util}% · ${gbU}/${gbT}G</span>
+            <span>GPU${g.index} ${g.util ?? "?"}% · ${gbU}/${gbT}G</span>
           </div>`;
         })
         .join("");
@@ -1239,17 +1239,33 @@
         syncWipeClipToTransform();
       }, { passive: false });
 
+      // Pan only once the held pointer moves past a small threshold; a plain click never grabs.
+      let pressed = false;
+      let downX = 0;
+      let downY = 0;
+      const endPan = () => {
+        pressed = false;
+        panning = false;
+        $("lbStage").classList.remove("grabbing");
+      };
+
       surface.addEventListener("pointerdown", (e) => {
         if (e.button !== 0) return;
-        panning = true;
-        lastX = e.clientX;
-        lastY = e.clientY;
-        $("lbStage").classList.add("grabbing");
-        surface.setPointerCapture(e.pointerId);
+        e.preventDefault(); // stop native <img> drag, which would cancel the pointer stream
+        pressed = true;
+        downX = lastX = e.clientX;
+        downY = lastY = e.clientY;
       });
 
       surface.addEventListener("pointermove", (e) => {
-        if (!panning) return;
+        if (!pressed) return;
+        if (!(e.buttons & 1)) return endPan();
+        if (!panning) {
+          if (Math.hypot(e.clientX - downX, e.clientY - downY) < 4) return;
+          panning = true;
+          $("lbStage").classList.add("grabbing");
+          surface.setPointerCapture(e.pointerId);
+        }
         state.lbTx += e.clientX - lastX;
         state.lbTy += e.clientY - lastY;
         lastX = e.clientX;
@@ -1258,10 +1274,9 @@
         syncWipeClipToTransform();
       });
 
-      surface.addEventListener("pointerup", () => {
-        panning = false;
-        $("lbStage").classList.remove("grabbing");
-      });
+      surface.addEventListener("pointerup", endPan);
+      surface.addEventListener("pointercancel", endPan);
+      surface.addEventListener("lostpointercapture", endPan);
 
       surface.addEventListener("dblclick", (e) => {
         const rect = surface.getBoundingClientRect();
