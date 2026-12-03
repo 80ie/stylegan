@@ -24,6 +24,7 @@
       <button class="nav-tab" data-tab="dgap">D Generalization</button>
       <button class="nav-tab" data-tab="images">Images</button>
       <button class="nav-tab" data-tab="palette">Palette</button>
+      <button class="nav-tab" data-tab="video">Video</button>
     </nav>
 
     <div class="topbar-spacer"></div>
@@ -164,7 +165,7 @@
         </div>
       </section>
 
-      <!-- TAB 3: IMAGES & ZOOM -->
+      <!-- TAB 3: IMAGES -->
       <section id="tab-images" class="tab-panel">
         <div class="toolbar-card">
           <span class="field">
@@ -243,6 +244,140 @@
             <div class="card-title">Hue Breakdown Table (%)</div>
           </div>
           <div id="hueTableWrap" class="table-wrap"></div>
+        </div>
+      </section>
+
+      <!-- TAB 5: VIDEO -->
+      <section id="tab-video" class="tab-panel">
+        <div class="vid-top mb-12">
+          <div class="card">
+            <div class="card-head">
+              <div class="segmented" id="vidModeGroup">
+                <button data-vmode="walk" class="active">Latent walk</button>
+                <button data-vmode="timelapse">Training timelapse</button>
+              </div>
+              <span id="vidEstimate" class="mono vid-estimate"></span>
+            </div>
+
+            <div id="vidWalkForm" class="vid-form" data-vform="walk">
+              <div class="vid-section">
+                <div class="vid-section-head">
+                  <span class="vid-label">Snapshots</span>
+                  <select id="vidWalkRun" title="Run to pick snapshots from"></select>
+                  <span class="vid-hint">pick one or more; several render side by side with the same latents</span>
+                </div>
+                <div id="vidPklChips" class="chip-list"></div>
+                <div id="vidSnapSelected" class="chip-list"></div>
+              </div>
+              <div class="vid-row">
+                <label class="vid-field"><span>Seeds</span><input type="text" data-p="seeds" value="0-15" size="10"></label>
+                <label class="vid-field"><span>Grid</span><input type="text" data-p="grid" value="2x2" size="4"></label>
+                <label class="vid-field"><span>Sec / keyframe</span><input type="number" data-p="sec_per_key" value="2" min="0.1" step="0.1"></label>
+                <label class="vid-field"><span>FPS</span><input type="number" data-p="fps" value="30" min="1" max="120"></label>
+                <label class="vid-field"><span>Tile size</span>
+                  <select data-p="tile_size">
+                    <option value="256">256</option><option value="384">384</option><option value="512" selected>512</option>
+                    <option value="768">768</option><option value="0">native</option>
+                  </select>
+                </label>
+                <label class="vid-field"><span>GPU</span>
+                  <select data-p="gpu"><option value="1" selected>GPU 1</option><option value="0">GPU 0</option></select>
+                </label>
+              </div>
+              <details class="vid-adv">
+                <summary>Advanced</summary>
+                <div class="vid-row">
+                  <label class="vid-field"><span>Path</span>
+                    <select data-p="path"><option value="keyframes">keyframes</option><option value="circle">great circle (z)</option></select>
+                  </label>
+                  <label class="vid-field"><span>Interpolation</span>
+                    <select data-p="interp"><option value="cubic">cubic</option><option value="linear">linear</option><option value="slerp">slerp</option></select>
+                  </label>
+                  <label class="vid-field"><span>Space</span>
+                    <select data-p="space"><option value="z">z</option><option value="w">w</option></select>
+                  </label>
+                  <label class="vid-field"><span>Loop sec (circle)</span><input type="number" data-p="loop_sec" value="8" min="0.5" step="0.5"></label>
+                  <label class="vid-field"><span>Truncation ψ</span><input type="number" data-p="psi" value="1" min="0" max="2" step="0.05"></label>
+                  <label class="vid-field"><span>ψ cutoff (ws)</span><input type="number" data-p="trunc_cutoff" placeholder="all" min="1" step="1"></label>
+                  <label class="vid-field"><span>Noise</span>
+                    <select data-p="noise"><option value="const">const</option><option value="random">random</option><option value="none">none</option></select>
+                  </label>
+                  <label class="vid-field"><span>Shuffle seed</span><input type="number" data-p="shuffle_seed" placeholder="off" step="1"></label>
+                  <label class="vid-field"><span>CRF</span><input type="number" data-p="crf" value="18" min="0" max="51"></label>
+                  <label class="vid-check"><input type="checkbox" data-p="label" checked><span>Snapshot label</span></label>
+                </div>
+              </details>
+            </div>
+
+            <div id="vidTlForm" class="vid-form" data-vform="timelapse" hidden>
+              <div class="vid-section">
+                <div class="vid-section-head">
+                  <span class="vid-label">Runs</span>
+                  <span class="vid-hint">played in run order; a run resumed from the previous one picks up at its resume point</span>
+                </div>
+                <div id="vidTlRuns" class="chip-list"></div>
+              </div>
+              <div class="vid-section">
+                <div class="vid-section-head">
+                  <span class="vid-label">Latents</span>
+                  <button id="vidTilesAll" class="btn btn-sm">All</button>
+                  <button id="vidTilesNone" class="btn btn-sm">None</button>
+                  <span id="vidTileInfo" class="vid-hint"></span>
+                </div>
+                <div id="vidTilePicker" class="tile-picker"></div>
+              </div>
+              <div class="vid-row">
+                <label class="vid-field"><span>Frames / snapshot</span><input type="number" data-p="hold" value="6" min="1" step="1"></label>
+                <label class="vid-field"><span>FPS</span><input type="number" data-p="fps" value="30" min="1" max="120"></label>
+                <label class="vid-field"><span>Tile size</span>
+                  <select data-p="tile_size">
+                    <option value="256">256</option><option value="384">384</option><option value="512" selected>512</option>
+                    <option value="768">768</option><option value="0">native</option>
+                  </select>
+                </label>
+              </div>
+              <details class="vid-adv">
+                <summary>Advanced</summary>
+                <div class="vid-row">
+                  <label class="vid-field"><span>Crossfade frames</span><input type="number" data-p="xfade" value="0" min="0" step="1"></label>
+                  <label class="vid-field"><span>End hold (s)</span><input type="number" data-p="end_hold" value="2" min="0" step="0.5"></label>
+                  <label class="vid-field"><span>Columns</span><input type="number" data-p="cols" placeholder="auto" min="1" step="1"></label>
+                  <label class="vid-field"><span>CRF</span><input type="number" data-p="crf" value="18" min="0" max="51"></label>
+                  <label class="vid-check"><input type="checkbox" data-p="label" checked><span>kimg label</span></label>
+                </div>
+              </details>
+            </div>
+
+            <div class="vid-foot">
+              <span id="vidFormError" class="vid-error"></span>
+              <button id="vidRenderBtn" class="btn btn-primary">Render</button>
+            </div>
+          </div>
+
+          <div class="card vid-job">
+            <div class="card-head">
+              <div class="card-title">
+                <span>Render Job</span>
+                <span id="vidJobState" class="card-subtitle">idle</span>
+              </div>
+              <button id="vidCancelBtn" class="btn btn-sm" disabled>Cancel</button>
+            </div>
+            <div class="vid-job-body">
+              <div class="progress"><div id="vidProgressBar" class="progress-bar"></div></div>
+              <div id="vidProgressText" class="mono vid-hint"></div>
+              <div id="vidLog" class="eval-log vid-log"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title">
+              <span>Videos</span>
+              <span id="vidGalleryPath" class="card-subtitle mono"></span>
+            </div>
+          </div>
+          <div id="vidGallery" class="vid-gallery"></div>
         </div>
       </section>
     </main>

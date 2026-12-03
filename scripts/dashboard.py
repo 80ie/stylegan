@@ -4,8 +4,9 @@
 Serves a dark-mode TensorBoard/W&B-style UI over stylegan3/runs/* with:
 - Interactive multi-run ECharts scalars & hyperparam diff table
 - D(train) vs D(near_unseen) vs D(fake) generalization view + GPU 1 eval runner
-- Fast tile-cropped image gallery with full-res pan/zoom lightbox & A/B compare
+- Image gallery over cached snapshot tiles (tilecache.py) with full-res pan/zoom lightbox & A/B compare
 - White-balanced huegrid palette breakdown
+- Video tab: latent walks / training timelapses rendered by make_video.py into outputs/<group>/videos
 
 Usage:
   .venv/bin/python scripts/dashboard.py [--host 127.0.0.1] [--port 6008]
@@ -30,13 +31,13 @@ from urllib.parse import parse_qs, unquote, urlparse
 import numpy as np
 from PIL import Image
 
-Image.MAX_IMAGE_PIXELS = None
+from tilecache import OUTPUTS_ROOT, ROOT, RUNS_ROOT, grid_tiles, safe_join, tile_path
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-RUNS_ROOT = os.path.join(ROOT, "stylegan3", "runs")
-UI_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dashboard_ui")
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+UI_ROOT = os.path.join(SCRIPTS, "dashboard_ui")
 STATS_WB = os.path.join(ROOT, "datasets", "subsets", "ohx_page_stats_wb.json")
-EVAL_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "eval_d_gap.py")
+EVAL_SCRIPT = os.path.join(SCRIPTS, "eval_d_gap.py")
+VIDEO_SCRIPT = os.path.join(SCRIPTS, "make_video.py")
 
 HUE_NAMES = [
     "cyan-", "azure", "blue", "violet", "magenta", "rose",
@@ -44,10 +45,6 @@ HUE_NAMES = [
 ]
 
 # Thread-safe caches
-_IMG_LOCK = threading.Lock()
-_IMG_CACHE: OrderedDict[tuple[str, float], Image.Image] = OrderedDict()
-_IMG_CACHE_MAX = 4
-
 _TILE_LOCK = threading.Lock()
 _TILE_CACHE: OrderedDict[tuple, tuple[bytes, str]] = OrderedDict()
 _TILE_CACHE_MAX = 320
@@ -58,23 +55,7 @@ _HUE_CACHE: dict[tuple, list[float]] = {}
 _GPU_LOCK = threading.Lock()
 _GPU_CACHE: dict = {"ts": 0.0, "data": {"gpus": [], "error": None}}
 
-_EVAL_LOCK = threading.Lock()
-_EVAL_STATE: dict = {
-    "running": False,
-    "started_at": None,
-    "finished_at": None,
-    "exit_code": None,
-    "cmd": None,
-    "lines": [],
-}
-
-
-def safe_join(base: str, *parts: str) -> str | None:
-    base_abs = os.path.abspath(base)
-    target = os.path.abspath(os.path.join(base_abs, *parts))
-    if target == base_abs or target.startswith(base_abs + os.sep):
-        return target
-    return None
+PROGRESS_RE = re.compile(r"^progress (\d+)/(\d+)$")
 
 
 def load_jsonl(path: str) -> list[dict]:
@@ -193,6 +174,13 @@ def load_run_payload(run_dir: str) -> dict:
         bn = os.path.basename(fp)
         images.append({"name": bn, "kind": "fakes", "kimg": parse_image_kimg(bn), "mtime": os.path.getmtime(fp)})
 
+    # Parent run within this group, so the Video tab can follow a resume lineage.
+    resume_pkl = opts.get("resume_pkl")
+    parent = os.path.dirname(os.path.abspath(resume_pkl)) if resume_pkl else None
+    summary["resume_run"] = (
+        os.path.basename(parent) if parent and os.path.dirname(parent) == os.path.dirname(run_dir) else None
+    )
+
     last_ts = timestamps[-1] if timestamps else None
     age_sec = max(0.0, time.time() - last_ts) if last_ts else None
 
@@ -229,60 +217,25 @@ def list_groups() -> list[dict]:
     return groups
 
 
-def get_cached_image(path: str) -> Image.Image:
-    mtime = os.path.getmtime(path)
-    key = (path, mtime)
-    with _IMG_LOCK:
-        im = _IMG_CACHE.get(key)
-        if im is not None:
-            _IMG_CACHE.move_to_end(key)
-            return im
-    # Decode outside lock so concurrent requests don't stall on disk I/O
-    loaded = Image.open(path)
-    loaded.load()
-    with _IMG_LOCK:
-        _IMG_CACHE[key] = loaded
-        _IMG_CACHE.move_to_end(key)
-        while len(_IMG_CACHE) > _IMG_CACHE_MAX:
-            _IMG_CACHE.popitem(last=False)
-    return loaded
-
-
-def get_tile_bytes(path: str, tile_size: int, idx: int, out_size: int, fmt: str) -> tuple[bytes, str]:
-    mtime = os.path.getmtime(path)
-    fmt = "png" if fmt == "png" else "webp"
-    out_size = max(64, min(out_size, tile_size))
-    key = (path, mtime, tile_size, idx, out_size, fmt)
-
+def get_tile_bytes(meta: dict, idx: int, out_size: int) -> tuple[bytes, str]:
+    """Native size: the cached lossless tile as-is. Smaller: a resized lossy WebP (memory LRU)."""
+    path = tile_path(meta, idx)
+    if out_size >= meta["tile_size"]:
+        with open(path, "rb") as f:
+            return f.read(), "image/webp"
+    out_size = max(64, out_size)
+    key = (path, meta["src_mtime"], out_size)
     with _TILE_LOCK:
         cached = _TILE_CACHE.get(key)
         if cached is not None:
             _TILE_CACHE.move_to_end(key)
             return cached
 
-    im = get_cached_image(path)
-    cols = max(1, im.width // tile_size)
-    rows = max(1, im.height // tile_size)
-    total = cols * rows
-    if idx < 0 or idx >= total:
-        raise IndexError(f"tile idx {idx} out of range 0..{total - 1}")
-
-    r, c = divmod(idx, cols)
-    box = (c * tile_size, r * tile_size, (c + 1) * tile_size, (r + 1) * tile_size)
-    tile = im.crop(box)
-    if out_size < tile_size:
-        tile = tile.resize((out_size, out_size), Image.Resampling.LANCZOS)
-
+    with Image.open(path) as tile:
+        small = tile.convert("RGB").resize((out_size, out_size), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    if fmt == "png":
-        tile.save(buf, format="PNG", compress_level=3)
-        ctype = "image/png"
-    else:
-        quality = 94 if out_size >= tile_size else 86
-        tile.save(buf, format="WEBP", quality=quality, method=2)
-        ctype = "image/webp"
-
-    result = (buf.getvalue(), ctype)
+    small.save(buf, format="WEBP", quality=86, method=2)
+    result = (buf.getvalue(), "image/webp")
     with _TILE_LOCK:
         _TILE_CACHE[key] = result
         _TILE_CACHE.move_to_end(key)
@@ -306,22 +259,17 @@ def tile_hue_hist(t: np.ndarray) -> np.ndarray:
     return np.histogram(ang, bins=12, range=(-np.pi, np.pi))[0] / rgb.shape[0]
 
 
-def grid_hue_cached(path: str, tile_size: int) -> list[float]:
-    key = ("grid", path, os.path.getmtime(path), tile_size)
+def grid_hue_cached(group: str, run: str, fname: str) -> list[float]:
+    meta = grid_tiles(group, run, fname)
+    key = ("grid", meta["dir"], meta["src_mtime"])
     with _HUE_LOCK:
         if key in _HUE_CACHE:
             return _HUE_CACHE[key]
-    im = get_cached_image(path)
-    arr = np.asarray(im.convert("RGB"))
-    vals = np.mean(
-        [
-            tile_hue_hist(arr[r : r + tile_size, c : c + tile_size])
-            for r in range(0, arr.shape[0] - tile_size + 1, tile_size)
-            for c in range(0, arr.shape[1] - tile_size + 1, tile_size)
-        ],
-        axis=0,
-    )
-    out = [round(float(v) * 100.0, 3) for v in vals]
+    hists = []
+    for i in range(meta["count"]):
+        with Image.open(tile_path(meta, i)) as im:
+            hists.append(tile_hue_hist(np.asarray(im.convert("RGB"))))
+    out = [round(float(v) * 100.0, 3) for v in np.mean(hists, axis=0)]
     with _HUE_LOCK:
         _HUE_CACHE[key] = out
     return out
@@ -392,52 +340,138 @@ def query_gpus() -> dict:
     return result
 
 
-def start_eval_job(run_dirs: list[str], gpu: str, force: bool) -> tuple[bool, str]:
-    with _EVAL_LOCK:
-        if _EVAL_STATE["running"]:
-            return False, "An evaluation job is already running."
-        cmd = [sys.executable, "-u", EVAL_SCRIPT, "--gpu", str(gpu)]
-        if force:
-            cmd.append("--force")
-        cmd.extend(run_dirs)
-        _EVAL_STATE.update({
-            "running": True,
-            "started_at": time.time(),
-            "finished_at": None,
-            "exit_code": None,
-            "cmd": " ".join(cmd),
-            "lines": [f"$ {' '.join(cmd)}"],
-        })
+class Job:
+    """One background subprocess at a time, with a rolling log tail and parsed progress."""
 
-    def _runner():
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.proc: subprocess.Popen | None = None
+        self.state: dict = {
+            "running": False, "started_at": None, "finished_at": None, "exit_code": None,
+            "cmd": None, "lines": [], "progress": None, "cancelled": False,
+        }
+
+    def status(self) -> dict:
+        with self.lock:
+            return {**self.state, "lines": list(self.state["lines"])}
+
+    def start(self, cmd: list[str]) -> tuple[bool, str]:
+        with self.lock:
+            if self.state["running"]:
+                return False, "A job is already running."
+            try:
+                self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            except OSError as e:
+                return False, str(e)
+            shown = " ".join(os.path.basename(c) if os.path.isabs(c) else c for c in cmd)
+            self.state.update({
+                "running": True, "started_at": time.time(), "finished_at": None, "exit_code": None,
+                "cmd": " ".join(cmd), "lines": [f"$ {shown}"], "progress": None, "cancelled": False,
+            })
+            proc = self.proc
+        threading.Thread(target=self._pump, args=(proc,), daemon=True).start()
+        return True, "started"
+
+    def _pump(self, proc: subprocess.Popen) -> None:
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            line = raw.rstrip("\n")
+            m = PROGRESS_RE.match(line)
+            with self.lock:
+                if m:
+                    self.state["progress"] = [int(m.group(1)), int(m.group(2))]
+                else:
+                    self.state["lines"] = (self.state["lines"] + [line])[-300:]
+        rc = proc.wait()
+        with self.lock:
+            self.state.update({"running": False, "exit_code": rc, "finished_at": time.time()})
+
+    def cancel(self) -> bool:
+        with self.lock:
+            if not self.state["running"] or self.proc is None:
+                return False
+            self.proc.terminate()
+            self.state["cancelled"] = True
+            self.state["lines"].append("[cancel requested]")
+            return True
+
+
+EVAL_JOB = Job()
+VIDEO_JOB = Job()
+
+VIDEO_COMMON = {"tile_size": int, "fps": float, "crf": int, "label": bool}
+VIDEO_PARAMS = {
+    "walk": {
+        "seeds": str, "grid": str, "path": str, "interp": str, "space": str, "sec_per_key": float,
+        "loop_sec": float, "psi": float, "trunc_cutoff": int, "noise": str, "shuffle_seed": int, "gpu": str,
+    },
+    "timelapse": {"tiles": str, "cols": int, "hold": int, "xfade": int, "end_hold": float},
+}
+
+
+def video_command(body: dict) -> list[str]:
+    """Validate a Video-tab request and turn it into a make_video.py argv (raises ValueError)."""
+    mode = body.get("mode")
+    group = str(body.get("group", ""))
+    if mode not in VIDEO_PARAMS:
+        raise ValueError("unknown mode")
+    gdir = safe_join(RUNS_ROOT, group)
+    if not gdir or not os.path.isdir(gdir):
+        raise ValueError("group not found")
+    cmd = [sys.executable, "-u", "-W", "ignore", VIDEO_SCRIPT, mode, group]
+    if mode == "walk":
+        snaps = body.get("snaps") or []
+        if not snaps:
+            raise ValueError("pick at least one snapshot")
+        for spec in snaps:
+            run, _, pkl = str(spec).partition("/")
+            p = safe_join(RUNS_ROOT, group, run, pkl)
+            if not p or not pkl.endswith(".pkl") or not os.path.isfile(p):
+                raise ValueError(f"snapshot not found: {spec}")
+            cmd += ["--snap", f"{run}/{pkl}"]
+    else:
+        runs = body.get("runs") or []
+        if not runs:
+            raise ValueError("pick at least one run")
+        for run in runs:
+            rd = safe_join(RUNS_ROOT, group, str(run))
+            if not rd or not os.path.isdir(rd):
+                raise ValueError(f"run not found: {run}")
+            cmd.append(str(run))
+    params = body.get("params") or {}
+    for key, typ in {**VIDEO_COMMON, **VIDEO_PARAMS[mode]}.items():
+        v = params.get(key)
+        if v is None or v == "":
+            continue
+        flag = "--" + key.replace("_", "-")
+        if typ is bool:
+            cmd.append(flag if v else f"--no-{key.replace('_', '-')}")
+        else:
+            cmd += [flag, str(typ(v))]
+    return cmd
+
+
+def videos_dir(group: str) -> str | None:
+    return safe_join(OUTPUTS_ROOT, group, "videos")
+
+
+def list_videos(group: str) -> list[dict]:
+    vdir = videos_dir(group)
+    if not vdir or not os.path.isdir(vdir):
+        return []
+    out = []
+    for p in glob.glob(os.path.join(vdir, "*.mp4")):
+        name = os.path.basename(p)
+        meta = None
         try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-            )
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                with _EVAL_LOCK:
-                    _EVAL_STATE["lines"].append(line.rstrip("\n"))
-                    if len(_EVAL_STATE["lines"]) > 300:
-                        _EVAL_STATE["lines"] = _EVAL_STATE["lines"][-300:]
-            rc = proc.wait()
-            with _EVAL_LOCK:
-                _EVAL_STATE["exit_code"] = rc
-                _EVAL_STATE["finished_at"] = time.time()
-                _EVAL_STATE["running"] = False
-        except Exception as e:
-            with _EVAL_LOCK:
-                _EVAL_STATE["lines"].append(f"[error] {e}")
-                _EVAL_STATE["exit_code"] = -1
-                _EVAL_STATE["finished_at"] = time.time()
-                _EVAL_STATE["running"] = False
-
-    threading.Thread(target=_runner, daemon=True).start()
-    return True, "started"
+            with open(p[:-4] + ".json") as f:
+                meta = json.load(f)
+        except (OSError, ValueError):
+            pass
+        st = os.stat(p)
+        out.append({"name": name, "size": st.st_size, "mtime": st.st_mtime, "meta": meta})
+    out.sort(key=lambda v: v["mtime"], reverse=True)
+    return out
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
@@ -464,6 +498,47 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def send_file_range(self, fpath: str, ctype: str):
+        """Stream a file, honouring a single `Range: bytes=` request (browsers need it to seek video)."""
+        size = os.path.getsize(fpath)
+        start, end = 0, size - 1
+        status = HTTPStatus.OK
+        m = re.fullmatch(r"bytes=(\d*)-(\d*)", (self.headers.get("Range") or "").strip())
+        if m and (m.group(1) or m.group(2)):
+            if m.group(1):
+                start = int(m.group(1))
+                end = min(int(m.group(2)), size - 1) if m.group(2) else size - 1
+            else:
+                start = max(0, size - int(m.group(2)))
+            if start > end:
+                self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            status = HTTPStatus.PARTIAL_CONTENT
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start + 1))
+        if status == HTTPStatus.PARTIAL_CONTENT:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        with open(fpath, "rb") as f:
+            f.seek(start)
+            remaining = end - start + 1
+            while remaining > 0:
+                chunk = f.read(min(1 << 20, remaining))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+
+    def grid_path_parts(self, path: str, prefix: str) -> tuple[str, str, str] | None:
+        parts = path[len(prefix):].strip("/").split("/", 2)
+        return (parts[0], parts[1], parts[2]) if len(parts) == 3 else None
+
     def do_GET(self):
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
@@ -477,8 +552,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self.send_json(query_gpus())
 
             if path == "/api/eval/status":
-                with _EVAL_LOCK:
-                    return self.send_json(dict(_EVAL_STATE))
+                return self.send_json(EVAL_JOB.status())
+
+            if path == "/api/video/status":
+                return self.send_json(VIDEO_JOB.status())
+
+            if path.startswith("/api/videos/"):
+                return self.send_json({"videos": list_videos(path[len("/api/videos/"):].strip("/"))})
+
+            if path.startswith("/outputs/"):
+                rel = path[len("/outputs/"):].strip("/").split("/")
+                fpath = safe_join(OUTPUTS_ROOT, *rel)
+                if len(rel) != 3 or rel[1] != "videos" or not rel[2].endswith(".mp4") or not fpath or not os.path.isfile(fpath):
+                    return self.send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+                return self.send_file_range(fpath, "video/mp4")
 
             if path.startswith("/api/group/"):
                 group = path[len("/api/group/"):].strip("/")
@@ -499,67 +586,49 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 parts = path[len("/api/hue/"):].strip("/").split("/", 1)
                 if len(parts) != 2:
                     return self.send_json({"error": "bad path"}, HTTPStatus.BAD_REQUEST)
-                rdir = safe_join(RUNS_ROOT, parts[0], parts[1])
+                group, run = parts
+                rdir = safe_join(RUNS_ROOT, group, run)
                 if not rdir or not os.path.isdir(rdir):
                     return self.send_json({"error": "run not found"}, HTTPStatus.NOT_FOUND)
                 opts_p = os.path.join(rdir, "training_options.json")
                 opts = json.load(open(opts_p)) if os.path.exists(opts_p) else {}
                 ts = opts.get("training_set_kwargs") or {}
-                tile_size = int(ts.get("resolution") or 1024)
                 rows = []
                 sub = subset_hue_cached(ts.get("index_file"))
                 if sub is not None:
                     rows.append({"label": "subset", "bins": sub, "total": round(sum(sub), 2)})
-                reals_p = os.path.join(rdir, "reals.png")
-                if os.path.exists(reals_p):
-                    bins = grid_hue_cached(reals_p, tile_size)
+                if os.path.exists(os.path.join(rdir, "reals.png")):
+                    bins = grid_hue_cached(group, run, "reals.png")
                     rows.append({"label": "reals", "bins": bins, "total": round(sum(bins), 2)})
                 for fp in sorted(glob.glob(os.path.join(rdir, "fakes0*.png"))):
                     bn = os.path.basename(fp)
-                    bins = grid_hue_cached(fp, tile_size)
+                    bins = grid_hue_cached(group, run, bn)
                     rows.append({"label": bn[5:11], "file": bn, "bins": bins, "total": round(sum(bins), 2)})
                 return self.send_json({"names": HUE_NAMES, "rows": rows})
 
             if path.startswith("/api/grid_info/"):
-                parts = path[len("/api/grid_info/"):].strip("/").split("/", 2)
-                if len(parts) != 3:
+                parts = self.grid_path_parts(path, "/api/grid_info/")
+                if not parts:
                     return self.send_json({"error": "bad path"}, HTTPStatus.BAD_REQUEST)
-                rdir = safe_join(RUNS_ROOT, parts[0], parts[1])
-                fpath = safe_join(RUNS_ROOT, parts[0], parts[1], parts[2])
-                if not rdir or not fpath or not os.path.isfile(fpath):
-                    return self.send_json({"error": "image not found"}, HTTPStatus.NOT_FOUND)
-                opts_p = os.path.join(rdir, "training_options.json")
-                opts = json.load(open(opts_p)) if os.path.exists(opts_p) else {}
-                tile_size = int((opts.get("training_set_kwargs") or {}).get("resolution") or 1024)
-                with Image.open(fpath) as im:
-                    w, h = im.size
-                cols = max(1, w // tile_size)
-                rows = max(1, h // tile_size)
+                meta = grid_tiles(*parts)
                 return self.send_json({
-                    "width": w,
-                    "height": h,
-                    "tile_size": tile_size,
-                    "cols": cols,
-                    "rows": rows,
-                    "count": cols * rows,
-                    "mtime": os.path.getmtime(fpath),
+                    "width": meta["width"],
+                    "height": meta["height"],
+                    "tile_size": meta["tile_size"],
+                    "cols": meta["cols"],
+                    "rows": meta["rows"],
+                    "count": meta["count"],
+                    "mtime": meta["src_mtime"],
                 })
 
             if path.startswith("/api/tile/"):
-                parts = path[len("/api/tile/"):].strip("/").split("/", 2)
-                if len(parts) != 3:
+                parts = self.grid_path_parts(path, "/api/tile/")
+                if not parts:
                     return self.send_json({"error": "bad path"}, HTTPStatus.BAD_REQUEST)
-                rdir = safe_join(RUNS_ROOT, parts[0], parts[1])
-                fpath = safe_join(RUNS_ROOT, parts[0], parts[1], parts[2])
-                if not rdir or not fpath or not os.path.isfile(fpath):
-                    return self.send_json({"error": "image not found"}, HTTPStatus.NOT_FOUND)
-                opts_p = os.path.join(rdir, "training_options.json")
-                opts = json.load(open(opts_p)) if os.path.exists(opts_p) else {}
-                tile_size = int((opts.get("training_set_kwargs") or {}).get("resolution") or 1024)
+                meta = grid_tiles(*parts)
                 idx = int((qs.get("idx") or ["0"])[0])
                 size = int((qs.get("size") or ["384"])[0])
-                fmt = (qs.get("fmt") or ["webp"])[0]
-                data, ctype = get_tile_bytes(fpath, tile_size, idx, size, fmt)
+                data, ctype = get_tile_bytes(meta, idx, size)
                 return self.send_bytes(data, ctype, cache_header="public, max-age=3600")
 
             # Static UI files
@@ -573,6 +642,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             cache = "public, max-age=86400" if "/vendor/" in fpath else "no-cache"
             with open(fpath, "rb") as f:
                 return self.send_bytes(f.read(), ctype, cache_header=cache)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except (FileNotFoundError, IndexError) as e:
+            self.send_json({"error": str(e)}, HTTPStatus.NOT_FOUND)
         except Exception as e:
             self.send_json({"error": str(e)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
@@ -594,8 +667,31 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         run_dirs.append(rd)
                 if not run_dirs:
                     return self.send_json({"error": "no valid runs selected"}, HTTPStatus.BAD_REQUEST)
-                ok, msg = start_eval_job(run_dirs, gpu, force)
+                cmd = [sys.executable, "-u", EVAL_SCRIPT, "--gpu", gpu] + (["--force"] if force else []) + run_dirs
+                ok, msg = EVAL_JOB.start(cmd)
                 return self.send_json({"ok": ok, "message": msg}, HTTPStatus.OK if ok else HTTPStatus.CONFLICT)
+
+            if path == "/api/video/start":
+                try:
+                    cmd = video_command(body)
+                except ValueError as e:
+                    return self.send_json({"error": str(e)}, HTTPStatus.BAD_REQUEST)
+                ok, msg = VIDEO_JOB.start(cmd)
+                return self.send_json({"ok": ok, "message": msg}, HTTPStatus.OK if ok else HTTPStatus.CONFLICT)
+
+            if path == "/api/video/cancel":
+                return self.send_json({"ok": VIDEO_JOB.cancel()})
+
+            if path == "/api/videos/delete":
+                name = str(body.get("name", ""))
+                vdir = videos_dir(str(body.get("group", "")))
+                fpath = safe_join(vdir, name) if vdir and re.fullmatch(r"[\w.-]+\.mp4", name) else None
+                if not fpath or not os.path.isfile(fpath):
+                    return self.send_json({"error": "video not found"}, HTTPStatus.NOT_FOUND)
+                os.remove(fpath)
+                if os.path.exists(fpath[:-4] + ".json"):
+                    os.remove(fpath[:-4] + ".json")
+                return self.send_json({"ok": True})
             return self.send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
         except Exception as e:
             self.send_json({"error": str(e)}, HTTPStatus.INTERNAL_SERVER_ERROR)

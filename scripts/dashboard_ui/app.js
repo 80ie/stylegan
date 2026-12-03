@@ -176,7 +176,35 @@
     return emaSmooth(pairs, state.smoothing);
   }
 
+  // Legend sits above the plot so it never collides with the x-axis name.
+  const LEGEND = {
+    type: "scroll",
+    top: 4,
+    left: 10,
+    right: 10,
+    itemWidth: 14,
+    itemHeight: 8,
+    textStyle: { color: "#bdae93", fontSize: 11, fontFamily: "ui-monospace, monospace" },
+    pageIconColor: "#83a598",
+    pageIconInactiveColor: "#504945",
+    pageTextStyle: { color: "#bdae93" },
+  };
+
+  const fmtTipValue = (v) => (typeof v === "number" ? (Math.abs(v) >= 100 ? v.toFixed(1) : v.toFixed(4)) : v);
+
   function baseChartOption({ xName, yLog = false, series = [], extra = {} }) {
+    // Series of one run share a name (one legend entry per run); `tip` tells them apart in the tooltip.
+    const tipFormatter = (params) => {
+      const ps = Array.isArray(params) ? params : [params];
+      if (!ps.length) return "";
+      const head = `${xName ? `${xName} ` : ""}${fmtTipValue(ps[0].axisValue)}`;
+      const rows = ps.map((p) => {
+        const label = (series[p.seriesIndex] && series[p.seriesIndex].tip) || p.seriesName;
+        const v = Array.isArray(p.value) ? p.value[1] : p.value;
+        return `<div class="tip-row">${p.marker}<span>${label}</span><b>${fmtTipValue(v)}</b></div>`;
+      });
+      return `<div class="tip-head">${head}</div>${rows.join("")}`;
+    };
     return {
       animation: false,
       backgroundColor: "transparent",
@@ -187,26 +215,16 @@
         borderWidth: 1,
         textStyle: { color: "#ebdbb2", fontSize: 11.5, fontFamily: "ui-monospace, monospace" },
         axisPointer: { type: "cross", lineStyle: { color: "#7c6f64", width: 1 } },
-        valueFormatter: (v) => (typeof v === "number" ? (Math.abs(v) >= 100 ? v.toFixed(1) : v.toFixed(4)) : v),
+        formatter: tipFormatter,
       },
-      legend: {
-        type: "scroll",
-        bottom: 2,
-        left: 10,
-        right: 10,
-        itemWidth: 14,
-        itemHeight: 8,
-        textStyle: { color: "#bdae93", fontSize: 11, fontFamily: "ui-monospace, monospace" },
-        pageIconColor: "#83a598",
-        pageTextStyle: { color: "#bdae93" },
-      },
-      grid: { left: 52, right: 16, top: 14, bottom: 42 },
+      legend: LEGEND,
+      grid: { left: 52, right: 16, top: 34, bottom: 40 },
       xAxis: {
         type: "value",
         name: xName || "",
         nameLocation: "middle",
-        nameGap: 20,
-        nameTextStyle: { color: "#928374", fontSize: 10.5 },
+        nameGap: 24,
+        nameTextStyle: { color: "#b0a28e", fontSize: 10.5 },
         scale: true,
         axisLine: { lineStyle: { color: "#504945" } },
         axisLabel: { color: "#a89984", fontSize: 10.5, fontFamily: "ui-monospace, monospace" },
@@ -294,6 +312,10 @@
   }
 
   async function loadGroup(group, resetSelection = false) {
+    if (group !== state.group) {
+      vid.snaps = null;
+      vid.tlRuns = null;
+    }
     state.group = group;
     const data = await apiJson(`/api/group/${encodeURIComponent(group)}`);
     const prevNames = new Set(state.runs.map((r) => r.name));
@@ -393,7 +415,7 @@
       const opt = inst.getOption();
       if (!opt || !opt.series) continue;
       opt.series.forEach((s, idx) => {
-        if (s.name && s.name.startsWith(run.short)) {
+        if (s.name === run.short) {
           inst.dispatchAction({ type: on ? "highlight" : "downplay", seriesIndex: idx });
         }
       });
@@ -535,7 +557,8 @@
         const pts = getPairs(r, kd.key);
         if (!pts.length) return;
         const s = {
-          name: spec.keys.length > 1 ? `${r.short} ${kd.label}` : r.short,
+          name: r.short,
+          tip: spec.keys.length > 1 ? `${r.short} ${kd.label}` : r.short,
           type: "line",
           data: pts,
           showSymbol: false,
@@ -646,7 +669,8 @@
       if (!pts.length) continue;
 
       logitSeries.push({
-        name: `${r.short} train`,
+        name: r.short,
+        tip: `${r.short} train`,
         type: "line",
         data: pts.map((p) => [p.kimg, p[mode].train.mean]),
         symbol: "circle",
@@ -656,7 +680,8 @@
       });
       if (pts.some((p) => p[mode].near_unseen)) {
         logitSeries.push({
-          name: `${r.short} near_unseen`,
+          name: r.short,
+          tip: `${r.short} near_unseen`,
           type: "line",
           data: pts.filter((p) => p[mode].near_unseen).map((p) => [p.kimg, p[mode].near_unseen.mean]),
           symbol: "diamond",
@@ -666,7 +691,8 @@
         });
       }
       logitSeries.push({
-        name: `${r.short} fake`,
+        name: r.short,
+        tip: `${r.short} fake`,
         type: "line",
         data: pts.map((p) => [p.kimg, p[mode].fake.mean]),
         symbol: "triangle",
@@ -681,7 +707,8 @@
           .map((p) => [p.kimg, p[mode].gap_train_unseen]);
         if (gapPts.length) {
           const s = {
-            name: `${r.short} gap`,
+            name: r.short,
+            tip: `${r.short} gap`,
             type: "line",
             data: gapPts,
             symbol: "circle",
@@ -701,7 +728,8 @@
         }
       } else {
         rightSeries.push({
-          name: `${r.short} train sign`,
+          name: r.short,
+          tip: `${r.short} train sign`,
           type: "line",
           data: pts.map((p) => [p.kimg, p[mode].train.sign]),
           symbol: "circle",
@@ -711,7 +739,8 @@
         });
         if (pts.some((p) => p[mode].near_unseen)) {
           rightSeries.push({
-            name: `${r.short} near sign`,
+            name: r.short,
+            tip: `${r.short} near sign`,
             type: "line",
             data: pts.filter((p) => p[mode].near_unseen).map((p) => [p.kimg, p[mode].near_unseen.sign]),
             symbol: "diamond",
@@ -913,11 +942,11 @@
     if (state.lbOpen) renderLightboxContent();
   }
 
-  function tileUrl(runName, snapName, idx, size = 384, fmt = "webp") {
+  function tileUrl(runName, snapName, idx, size = 384) {
     const run = getRunByName(runName);
     const im = run && run.images.find((x) => x.name === snapName);
     const v = im ? Math.floor(im.mtime) : 0;
-    return `/api/tile/${encodeURIComponent(state.group)}/${encodeURIComponent(runName)}/${encodeURIComponent(snapName)}?idx=${idx}&size=${size}&fmt=${fmt}&v=${v}`;
+    return `/api/tile/${encodeURIComponent(state.group)}/${encodeURIComponent(runName)}/${encodeURIComponent(snapName)}?idx=${idx}&size=${size}&v=${v}`;
   }
 
   async function renderImages() {
@@ -976,8 +1005,8 @@
 
     const cards = [];
     for (let i = 0; i < count; i++) {
-      const urlA = tileUrl(state.imgRunA, state.imgSnapA, i, thumbSize, "webp");
-      const urlB = hasB ? tileUrl(state.imgRunB, state.imgSnapB, i, thumbSize, "webp") : "";
+      const urlA = tileUrl(state.imgRunA, state.imgSnapA, i, thumbSize);
+      const urlB = hasB ? tileUrl(state.imgRunB, state.imgSnapB, i, thumbSize) : "";
       const tag = `#${String(i).padStart(2, "0")}`;
 
       if (effectiveView === "pair") {
@@ -1137,9 +1166,9 @@
     $("lbTitle").textContent = `Tile #${String(state.lbTileIdx).padStart(2, "0")} / ${total}`;
     $("lbSnapBadge").textContent = hasB ? `A: ${labelA}   vs   B: ${labelB}` : labelA;
 
-    // Use lossless PNG for native full-resolution zoom inspection
-    const urlA = tileUrl(state.imgRunA, state.imgSnapA, state.lbTileIdx, nat, "png");
-    const urlB = hasB ? tileUrl(state.imgRunB, state.imgSnapB, state.lbTileIdx, nat, "png") : "";
+    // Native size serves the cached lossless tile
+    const urlA = tileUrl(state.imgRunA, state.imgSnapA, state.lbTileIdx, nat);
+    const urlB = hasB ? tileUrl(state.imgRunB, state.imgSnapB, state.lbTileIdx, nat) : "";
 
     stage.classList.toggle("lb-pixelated", state.lbPixelated);
 
@@ -1346,13 +1375,18 @@
         borderColor: "#665c54",
         textStyle: { color: "#ebdbb2", fontSize: 11.5, fontFamily: "ui-monospace, monospace" },
       },
+      // Vertical, top-to-bottom in the same order as the stacked segments.
       legend: {
-        bottom: 2,
-        textStyle: { color: "#bdae93", fontSize: 10.5 },
-        itemWidth: 12,
-        itemHeight: 8,
+        ...LEGEND,
+        type: "plain",
+        orient: "vertical",
+        top: "middle",
+        left: "auto",
+        right: 8,
+        itemGap: 6,
+        data: [...names].reverse(),
       },
-      grid: { left: 46, right: 16, top: 14, bottom: 48 },
+      grid: { left: 46, right: 104, top: 18, bottom: 28 },
       xAxis: {
         type: "category",
         data: rows.map((r) => r.label),
@@ -1361,8 +1395,6 @@
       },
       yAxis: {
         type: "value",
-        name: "% area",
-        nameTextStyle: { color: "#928374", fontSize: 10.5 },
         axisLabel: { color: "#a89984", fontFamily: "ui-monospace, monospace", fontSize: 10.5 },
         splitLine: { lineStyle: { color: "#3c3836" } },
       },
@@ -1465,6 +1497,529 @@
     chartOptionsCache.set("hue-drift", { title: $("hueDriftTitle").textContent, opt: driftOpt });
   }
 
+  // --- Tab 5: Video ---
+  const vid = {
+    mode: "walk",
+    walkRun: null,
+    snaps: null, // ["run/pkl"]; null = default to the newest snapshot
+    tlRuns: null, // Set of run names; null = default to the newest run
+    tiles: new Set([0]),
+    tilesAllPending: false,
+    tileSrc: null, // { key, run, snap, info }
+    running: false,
+    wasRunning: false,
+    polling: null,
+    videos: [],
+    galleryGroup: null,
+    gallerySig: null,
+  };
+
+  const pklKimg = (pkl) => {
+    const m = pkl.match(/(\d+)\.pkl$/);
+    return m ? parseInt(m[1], 10) : null;
+  };
+  const splitSnap = (key) => {
+    const i = key.indexOf("/");
+    return [key.slice(0, i), key.slice(i + 1)];
+  };
+  const snapLabel = (key) => {
+    const [run, pkl] = splitSnap(key);
+    const r = getRunByName(run);
+    return `${r ? r.short : run}@${pklKimg(pkl)}k`;
+  };
+  const hasFakes = (r) => r.images.some((im) => im.kind === "fakes");
+  const fmtBytes = (n) => (n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+
+  function parseSeedCount(s) {
+    let n = 0;
+    for (const part of String(s).split(",")) {
+      const p = part.trim();
+      if (!p) continue;
+      const m = p.match(/^(\d+)-(\d+)$/);
+      if (m) {
+        if (+m[2] < +m[1]) return null;
+        n += +m[2] - +m[1] + 1;
+      } else if (/^\d+$/.test(p)) n += 1;
+      else return null;
+    }
+    return n || null;
+  }
+
+  function parseGrid(s) {
+    const m = String(s).trim().match(/^(\d+)x(\d+)$/);
+    return m && +m[1] > 0 && +m[2] > 0 ? [+m[1], +m[2]] : null;
+  }
+
+  const vidForm = (mode = vid.mode) => document.querySelector(`[data-vform="${mode}"]`);
+
+  function readParams(form) {
+    const out = {};
+    form.querySelectorAll("[data-p]").forEach((el) => {
+      if (el.type === "checkbox") out[el.dataset.p] = el.checked;
+      else if (el.type === "number") out[el.dataset.p] = el.value === "" ? null : Number(el.value);
+      else out[el.dataset.p] = el.value;
+    });
+    return out;
+  }
+
+  function writeParams(form, params) {
+    form.querySelectorAll("[data-p]").forEach((el) => {
+      const v = params[el.dataset.p];
+      if (v === undefined) return;
+      if (el.type === "checkbox") el.checked = !!v;
+      else el.value = v == null ? "" : String(v);
+    });
+  }
+
+  function nativeRes(runName) {
+    const r = getRunByName(runName);
+    return (r && r.opts.resolution) || 1024;
+  }
+
+  function tlSnapshots() {
+    // Mirrors make_video.timelapse_snapshots: a run resumed from the previous selected run
+    // continues from its resume kimg, and the parent stops there.
+    const runs = state.runs.filter((r) => vid.tlRuns && vid.tlRuns.has(r.name)).sort((a, b) => (a.name < b.name ? -1 : 1));
+    const out = [];
+    runs.forEach((r, i) => {
+      const prev = runs[i - 1];
+      const next = runs[i + 1];
+      const lo = prev && r.opts.resume_run === prev.name ? r.opts.resume_kimg || 0 : -1;
+      const hi = next && next.opts.resume_run === r.name ? next.opts.resume_kimg || 0 : Infinity;
+      for (const im of r.images) {
+        if (im.kind === "fakes" && im.kimg > lo && im.kimg <= hi) out.push({ run: r, im });
+      }
+    });
+    return out;
+  }
+
+  function resumeLineage(run) {
+    // The run plus the chain of runs it resumed from, oldest first.
+    const chain = [];
+    const seen = new Set();
+    for (let r = run; r && !seen.has(r.name); r = getRunByName(r.opts.resume_run)) {
+      seen.add(r.name);
+      if (hasFakes(r)) chain.unshift(r.name);
+    }
+    return chain;
+  }
+
+  function videoPlan() {
+    const p = readParams(vidForm());
+    const fps = p.fps || 30;
+    if (vid.mode === "walk") {
+      if (!vid.snaps || !vid.snaps.length) return { error: "Pick at least one snapshot." };
+      const nSeeds = parseSeedCount(p.seeds);
+      if (!nSeeds) return { error: "Seeds: use a list like 0-15,42." };
+      const grid = parseGrid(p.grid);
+      if (!grid) return { error: "Grid: use W×H like 2x2." };
+      let frames;
+      let note;
+      if (p.path === "circle") {
+        frames = Math.max(1, Math.round((p.loop_sec || 8) * fps));
+        note = "loop";
+      } else {
+        const keys = Math.max(2, Math.floor(nSeeds / (grid[0] * grid[1])));
+        frames = keys * Math.max(1, Math.round((p.sec_per_key || 2) * fps));
+        note = `${keys} keyframes per tile`;
+      }
+      const ts = Number(p.tile_size) || nativeRes(splitSnap(vid.snaps[0])[0]);
+      const n = vid.snaps.length;
+      const lh = p.label ? Math.max(20, Math.floor(ts / 16)) : 0;
+      return { params: p, frames, fps, note, width: n * grid[0] * ts + 8 * (n - 1), height: grid[1] * ts + lh };
+    }
+
+    if (!vid.tlRuns || !vid.tlRuns.size) return { error: "Pick at least one run." };
+    if (!vid.tiles.size) return { error: "Pick at least one latent." };
+    const snaps = tlSnapshots();
+    if (!snaps.length) return { error: "No fakes snapshots in the selected runs." };
+    const hold = Math.max(1, p.hold || 1);
+    const xfade = Math.max(0, p.xfade || 0);
+    const frames = snaps.length * hold + (snaps.length - 1) * xfade + Math.round((p.end_hold ?? 2) * fps);
+    const info = vid.tileSrc ? vid.tileSrc.info : null;
+    const all = !!info && vid.tiles.size === info.count;
+    const nt = vid.tiles.size;
+    const cols = Math.min(nt, p.cols || (all ? info.cols : Math.ceil(Math.sqrt(nt))));
+    const ts = Number(p.tile_size) || nativeRes(snaps[0].run.name);
+    const lh = p.label ? Math.max(20, Math.floor(ts / 16)) : 0;
+    const tiles = all ? "all" : [...vid.tiles].sort((a, b) => a - b).join(",");
+    return {
+      params: { ...p, tiles }, frames, fps, note: `${snaps.length} snapshot${snaps.length === 1 ? "" : "s"}`,
+      width: cols * ts, height: Math.ceil(nt / cols) * ts + lh,
+    };
+  }
+
+  function renderVidEstimate() {
+    const plan = videoPlan();
+    $("vidFormError").textContent = plan.error || "";
+    $("vidRenderBtn").disabled = !!plan.error || vid.running;
+    $("vidRenderBtn").textContent = vid.running ? "Rendering…" : "Render";
+    if (plan.error) {
+      $("vidEstimate").textContent = "";
+      return;
+    }
+    const w = plan.width + (plan.width % 2);
+    const h = plan.height + (plan.height % 2);
+    $("vidEstimate").textContent = `${plan.frames} frames · ${(plan.frames / plan.fps).toFixed(1)} s · ${w}×${h} · ${plan.note}`;
+  }
+
+  function setVidMode(mode) {
+    vid.mode = mode;
+    $("vidModeGroup").querySelectorAll("button").forEach((b) => b.classList.toggle("active", b.dataset.vmode === mode));
+    document.querySelectorAll("[data-vform]").forEach((f) => { f.hidden = f.dataset.vform !== mode; });
+    renderVideoTab();
+  }
+
+  function syncVidWalk() {
+    const runs = state.runs.filter((r) => r.pkls.length);
+    if (!vid.walkRun || !runs.some((r) => r.name === vid.walkRun)) {
+      vid.walkRun = runs.length ? runs[runs.length - 1].name : null;
+    }
+    const sel = $("vidWalkRun");
+    sel.innerHTML = runs.map((r) => `<option value="${r.name}">${r.short} (${r.pkls.length} snapshots)</option>`).join("");
+    sel.value = vid.walkRun || "";
+
+    if (vid.snaps === null) {
+      const r = getRunByName(vid.walkRun);
+      vid.snaps = r ? [`${r.name}/${r.pkls[r.pkls.length - 1]}`] : [];
+    }
+    vid.snaps = vid.snaps
+      .filter((k) => {
+        const [run, pkl] = splitSnap(k);
+        const r = getRunByName(run);
+        return r && r.pkls.includes(pkl);
+      })
+      .sort();
+
+    const run = getRunByName(vid.walkRun);
+    $("vidPklChips").innerHTML = run
+      ? run.pkls
+          .map((pkl) => {
+            const key = `${run.name}/${pkl}`;
+            return `<button class="chip ${vid.snaps.includes(key) ? "active" : ""}" data-snap="${key}">${pklKimg(pkl)}k</button>`;
+          })
+          .join("")
+      : `<span class="vid-hint">No network snapshots in this group.</span>`;
+
+    $("vidSnapSelected").innerHTML = vid.snaps.length
+      ? `<span class="vid-hint">Selected:</span>` +
+        vid.snaps
+          .map((k) => {
+            const col = runColor(splitSnap(k)[0]);
+            return `<span class="chip chip-tag"><span class="swatch" style="background:${col}"></span>${snapLabel(k)}<button data-unsnap="${k}" title="Remove" aria-label="Remove ${snapLabel(k)}">×</button></span>`;
+          })
+          .join("")
+      : "";
+  }
+
+  function syncVidTimelapse() {
+    const runs = state.runs.filter(hasFakes);
+    if (vid.tlRuns === null) vid.tlRuns = new Set(runs.length ? resumeLineage(runs[runs.length - 1]) : []);
+    for (const n of [...vid.tlRuns]) if (!runs.some((r) => r.name === n)) vid.tlRuns.delete(n);
+
+    $("vidTlRuns").innerHTML = runs.length
+      ? runs
+          .map((r) => {
+            const n = r.images.filter((im) => im.kind === "fakes").length;
+            return `<button class="chip ${vid.tlRuns.has(r.name) ? "active" : ""}" data-tlrun="${r.name}">
+              <span class="swatch" style="background:${runColor(r.name)}"></span>${r.short}<span class="chip-dim">${n}</span>
+            </button>`;
+          })
+          .join("")
+      : `<span class="vid-hint">No fakes snapshots in this group.</span>`;
+    syncTilePicker();
+  }
+
+  async function syncTilePicker() {
+    const picker = $("vidTilePicker");
+    const names = [...vid.tlRuns].sort();
+    const run = getRunByName(names[names.length - 1]) || state.runs.filter(hasFakes).slice(-1)[0];
+    if (!run) {
+      picker.innerHTML = "";
+      vid.tileSrc = null;
+      $("vidTileInfo").textContent = "";
+      return;
+    }
+    const fakes = run.images.filter((im) => im.kind === "fakes");
+    const im = fakes[fakes.length - 1];
+    const key = `${state.group}|${run.name}|${im.name}`;
+    if (!vid.tileSrc || vid.tileSrc.key !== key) {
+      let info;
+      try {
+        info = await apiJson(
+          `/api/grid_info/${encodeURIComponent(state.group)}/${encodeURIComponent(run.name)}/${encodeURIComponent(im.name)}`
+        );
+      } catch (e) {
+        picker.innerHTML = `<div class="empty-state">Error reading grid: ${e.message}</div>`;
+        return;
+      }
+      vid.tileSrc = { key, run: run.name, snap: im.name, kimg: im.kimg, short: run.short, info };
+      picker.style.setProperty("--picker-cols", String(info.cols));
+      picker.innerHTML = Array.from({ length: info.count }, (_, i) => `
+        <button class="tile-pick" data-tile="${i}" title="Latent #${i}">
+          <img src="${tileUrl(run.name, im.name, i, 160)}" loading="lazy" alt="Latent ${i}">
+          <span class="tile-badge">#${String(i).padStart(2, "0")}</span>
+        </button>`).join("");
+    }
+    const { info } = vid.tileSrc;
+    if (vid.tilesAllPending) {
+      vid.tiles = new Set(Array.from({ length: info.count }, (_, i) => i));
+      vid.tilesAllPending = false;
+    }
+    for (const t of [...vid.tiles]) if (t >= info.count) vid.tiles.delete(t);
+    picker.querySelectorAll(".tile-pick").forEach((b) => b.classList.toggle("active", vid.tiles.has(+b.dataset.tile)));
+    $("vidTileInfo").textContent = `${vid.tiles.size} of ${info.count} selected · thumbnails from ${vid.tileSrc.short} @ ${vid.tileSrc.kimg}k`;
+    renderVidEstimate();
+  }
+
+  function describeSources(m) {
+    if (!m || !m.params) return "";
+    if (m.mode === "walk") return (m.params.snap || []).map(snapLabel).join(", ");
+    const runs = (m.params.runs || []).map((r) => (getRunByName(r) || { short: r.slice(0, 5) }).short);
+    const span = runs.length > 1 ? `${runs[0]}–${runs[runs.length - 1]}` : runs[0] || "";
+    return `${span} · latents ${m.params.tiles}`;
+  }
+
+  async function loadVideoGallery() {
+    if (!state.group) return;
+    try {
+      const data = await apiJson(`/api/videos/${encodeURIComponent(state.group)}`);
+      vid.videos = data.videos || [];
+      vid.galleryGroup = state.group;
+      renderVideoGallery();
+    } catch (e) {
+      $("vidGallery").innerHTML = `<div class="empty-state">Error listing videos: ${e.message}</div>`;
+    }
+  }
+
+  function renderVideoGallery() {
+    const sig = state.group + "|" + vid.videos.map((v) => `${v.name}:${v.mtime}`).join(",");
+    if (sig === vid.gallerySig) return; // keep playing videos untouched
+    vid.gallerySig = sig;
+    $("vidGalleryPath").textContent = `outputs/${state.group}/videos · ${vid.videos.length}`;
+    const gallery = $("vidGallery");
+    if (!vid.videos.length) {
+      gallery.innerHTML = `<div class="empty-state">No videos for this group yet. Render one above.</div>`;
+      return;
+    }
+    gallery.innerHTML = vid.videos
+      .map((v) => {
+        const m = v.meta || {};
+        const url = `/outputs/${encodeURIComponent(state.group)}/videos/${encodeURIComponent(v.name)}?v=${Math.floor(v.mtime)}`;
+        const bits = [
+          m.mode,
+          m.width ? `${m.width}×${m.height}` : null,
+          m.duration != null ? `${m.duration.toFixed(1)} s` : null,
+          fmtBytes(v.size),
+        ].filter(Boolean);
+        const src = describeSources(m);
+        return `<div class="vid-card">
+          <div class="vid-media"><video src="${url}" preload="metadata" controls loop muted playsinline></video></div>
+          <div class="vid-card-body">
+            <div class="vid-card-title mono" title="${v.name}">${v.name}</div>
+            <div class="vid-card-meta">${bits.join(" · ")}</div>
+            ${src ? `<div class="vid-card-meta dim mono">${src}</div>` : ""}
+            <div class="vid-card-actions">
+              ${m.params ? `<button class="btn btn-sm" data-vreuse="${v.name}">Reuse settings</button>` : ""}
+              <a class="btn btn-sm" href="${url}" download="${v.name}">Download</a>
+              <button class="btn btn-sm" data-vdel="${v.name}">Delete</button>
+            </div>
+          </div>
+        </div>`;
+      })
+      .join("");
+  }
+
+  function reuseVideo(name) {
+    const v = vid.videos.find((x) => x.name === name);
+    const m = v && v.meta;
+    if (!m || !m.params) return;
+    writeParams(vidForm(m.mode), m.params);
+    if (m.mode === "walk") {
+      vid.snaps = (m.params.snap || []).slice();
+      if (vid.snaps.length) vid.walkRun = splitSnap(vid.snaps[0])[0];
+    } else {
+      vid.tlRuns = new Set(m.params.runs || []);
+      if (m.params.tiles === "all") vid.tilesAllPending = true;
+      else vid.tiles = new Set(String(m.params.tiles).split(",").map(Number));
+    }
+    setVidMode(m.mode);
+    $("tab-video").scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  async function deleteVideo(btn) {
+    if (!btn.dataset.armed) {
+      btn.dataset.armed = "1";
+      btn.textContent = "Confirm delete";
+      btn.classList.add("btn-danger");
+      setTimeout(() => {
+        delete btn.dataset.armed;
+        btn.textContent = "Delete";
+        btn.classList.remove("btn-danger");
+      }, 3000);
+      return;
+    }
+    try {
+      await apiJson("/api/videos/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ group: state.group, name: btn.dataset.vdel }),
+      });
+    } catch (_) {}
+    await loadVideoGallery();
+  }
+
+  function apiErrorText(e) {
+    const m = String(e.message).match(/\{.*\}$/);
+    try {
+      const j = JSON.parse(m[0]);
+      return j.error || j.message || e.message;
+    } catch (_) {
+      return e.message;
+    }
+  }
+
+  async function startVideo() {
+    const plan = videoPlan();
+    if (plan.error) return;
+    const body = { mode: vid.mode, group: state.group, params: plan.params };
+    if (vid.mode === "walk") body.snaps = vid.snaps;
+    else body.runs = [...vid.tlRuns].sort();
+    try {
+      await apiJson("/api/video/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      vid.wasRunning = true;
+    } catch (e) {
+      $("vidFormError").textContent = `Could not start: ${apiErrorText(e)}`;
+    }
+    await pollVideoStatus();
+  }
+
+  async function pollVideoStatus() {
+    let st;
+    try {
+      st = await apiJson("/api/video/status");
+    } catch (_) {
+      return;
+    }
+    vid.running = !!st.running;
+    const [i, n] = st.progress || [0, 0];
+    const pct = n ? (100 * i) / n : 0;
+    const failed = !st.running && st.exit_code != null && st.exit_code !== 0 && !st.cancelled;
+    const bar = $("vidProgressBar");
+    bar.style.width = `${pct}%`;
+    bar.classList.toggle("failed", failed);
+
+    let label = "idle";
+    if (st.running) label = n ? `rendering · ${pct.toFixed(0)}%` : "starting";
+    else if (st.cancelled) label = "cancelled";
+    else if (st.exit_code === 0) label = "done";
+    else if (failed) label = `failed (exit ${st.exit_code})`;
+    $("vidJobState").textContent = label;
+
+    const elapsed = st.started_at ? Math.max(0, (st.finished_at || Date.now() / 1000) - st.started_at) : 0;
+    $("vidProgressText").textContent = n
+      ? `${i} / ${n} frames · ${elapsed.toFixed(0)} s`
+      : st.running ? `loading · ${elapsed.toFixed(0)} s` : "";
+    const log = $("vidLog");
+    const text = (st.lines || []).join("\n") || "No render yet.";
+    if (log.textContent !== text) {
+      log.textContent = text;
+      log.scrollTop = log.scrollHeight;
+    }
+    $("vidCancelBtn").disabled = !st.running;
+    renderVidEstimate();
+
+    if (vid.wasRunning && !st.running) {
+      vid.wasRunning = false;
+      await loadVideoGallery();
+    }
+    if (st.running) {
+      vid.wasRunning = true;
+      if (!vid.polling) vid.polling = setInterval(pollVideoStatus, 1000);
+    } else if (vid.polling) {
+      clearInterval(vid.polling);
+      vid.polling = null;
+    }
+  }
+
+  function renderVideoTab() {
+    if (vid.mode === "walk") syncVidWalk();
+    else syncVidTimelapse();
+    renderVidEstimate();
+    if (vid.galleryGroup !== state.group) loadVideoGallery();
+  }
+
+  function bindVideoEvents() {
+    $("vidModeGroup").querySelectorAll("button").forEach((b) => {
+      b.addEventListener("click", () => setVidMode(b.dataset.vmode));
+    });
+    document.querySelectorAll("[data-vform]").forEach((f) => {
+      f.addEventListener("input", renderVidEstimate);
+      f.addEventListener("change", renderVidEstimate);
+    });
+    $("vidWalkRun").addEventListener("change", (e) => {
+      vid.walkRun = e.target.value;
+      syncVidWalk();
+    });
+    $("vidPklChips").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-snap]");
+      if (!b) return;
+      const k = b.dataset.snap;
+      vid.snaps = vid.snaps.includes(k) ? vid.snaps.filter((x) => x !== k) : [...vid.snaps, k];
+      syncVidWalk();
+      renderVidEstimate();
+    });
+    $("vidSnapSelected").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-unsnap]");
+      if (!b) return;
+      vid.snaps = vid.snaps.filter((x) => x !== b.dataset.unsnap);
+      syncVidWalk();
+      renderVidEstimate();
+    });
+    $("vidTlRuns").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-tlrun]");
+      if (!b) return;
+      const n = b.dataset.tlrun;
+      if (vid.tlRuns.has(n)) vid.tlRuns.delete(n);
+      else vid.tlRuns.add(n);
+      syncVidTimelapse();
+      renderVidEstimate();
+    });
+    $("vidTilePicker").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-tile]");
+      if (!b) return;
+      const t = +b.dataset.tile;
+      if (vid.tiles.has(t)) vid.tiles.delete(t);
+      else vid.tiles.add(t);
+      syncTilePicker();
+    });
+    $("vidTilesAll").addEventListener("click", () => {
+      vid.tilesAllPending = true;
+      syncTilePicker();
+    });
+    $("vidTilesNone").addEventListener("click", () => {
+      vid.tiles.clear();
+      syncTilePicker();
+    });
+    $("vidRenderBtn").addEventListener("click", startVideo);
+    $("vidCancelBtn").addEventListener("click", async () => {
+      try {
+        await apiJson("/api/video/cancel", { method: "POST" });
+      } catch (_) {}
+      await pollVideoStatus();
+    });
+    $("vidGallery").addEventListener("click", (e) => {
+      const reuse = e.target.closest("[data-vreuse]");
+      if (reuse) return reuseVideo(reuse.dataset.vreuse);
+      const del = e.target.closest("[data-vdel]");
+      if (del) deleteVideo(del);
+    });
+  }
+
   // --- Expand Chart Modal ---
   function openChartModal(id) {
     const item = chartOptionsCache.get(id);
@@ -1474,12 +2029,15 @@
     const body = $("chartModalBody");
     if (modalChart) modalChart.dispose();
     modalChart = echarts.init(body, null, { renderer: "canvas" });
-    const opt = JSON.parse(JSON.stringify(item.opt));
-    opt.dataZoom = [
-      { type: "inside", xAxisIndex: 0, filterMode: "none" },
-      { type: "slider", xAxisIndex: 0, bottom: 34, height: 18, borderColor: "#504945", fillerColor: "rgba(131,165,152,0.22)" },
-    ];
-    if (opt.grid) opt.grid.bottom = 86;
+    // Shallow copy keeps tooltip formatter functions (a JSON round-trip would drop them).
+    const opt = {
+      ...item.opt,
+      dataZoom: [
+        { type: "inside", xAxisIndex: 0, filterMode: "none" },
+        { type: "slider", xAxisIndex: 0, bottom: 8, height: 18, borderColor: "#504945", fillerColor: "rgba(131,165,152,0.22)" },
+      ],
+      grid: { ...(item.opt.grid || {}), bottom: 72 },
+    };
     modalChart.setOption(opt, true);
   }
 
@@ -1497,6 +2055,7 @@
     else if (state.activeTab === "dgap") renderDgap();
     else if (state.activeTab === "images") renderImages();
     else if (state.activeTab === "palette") loadAndRenderHue();
+    else if (state.activeTab === "video") renderVideoTab();
     setTimeout(resizeVisibleCharts, 30);
   }
 
@@ -1652,6 +2211,8 @@
       renderImages();
     });
 
+    bindVideoEvents();
+
     // Palette controls
     $("hueRunSelect").addEventListener("change", (e) => {
       state.hueRun = e.target.value;
@@ -1746,7 +2307,7 @@
   // --- Boot ---
   async function boot() {
     bindEvents();
-    await Promise.all([loadGroups(), refreshGpu(), pollEvalStatus()]);
+    await Promise.all([loadGroups(), refreshGpu(), pollEvalStatus(), pollVideoStatus()]);
     setInterval(refreshGpu, 5000);
   }
 
