@@ -3,3 +3,4 @@
 /stylegan3
 __pycache__/
 *.mp4
+/outputs
