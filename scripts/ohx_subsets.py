@@ -31,7 +31,12 @@ def _init(path):
 
 
 def page_stats(fname):
-    page = np.asarray(Image.open(io.BytesIO(_zip.read(fname))).convert('RGB'))[:, PAGE_X0:PAGE_X1].astype(np.float32)
+    return [fname, *page_stats_array(np.asarray(Image.open(io.BytesIO(_zip.read(fname))).convert('RGB')))]
+
+
+def page_stats_array(img):
+    """Stats (FIELDS[1:]) of one 1024x1024 dataset image."""
+    page = img[:, PAGE_X0:PAGE_X1].astype(np.float32)
     # 4x4 box average: suppresses scan noise that white-balance gain would amplify into fake chroma.
     rgb = page.reshape(256, 4, (PAGE_X1 - PAGE_X0) // 4, 4, 3).mean((1, 3)).reshape(-1, 3)
     luma = rgb @ np.float32([0.299, 0.587, 0.114])
@@ -51,7 +56,7 @@ def page_stats(fname):
         div = 0.0
     hist = np.histogram(hue, bins=HUE_BINS, range=(-np.pi, np.pi))[0] / rgb.shape[0]
     n = rgb.shape[0]
-    return [fname, *map(float, paper), float((chroma > 30).sum() / n), float((chroma > 60).sum() / n), div,
+    return [*map(float, paper), float((chroma > 30).sum() / n), float((chroma > 60).sum() / n), div,
             float(((wb_luma > 200) & (chroma < 20)).sum() / n), *map(float, hist)]
 
 
