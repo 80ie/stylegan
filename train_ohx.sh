@@ -93,6 +93,7 @@ AUG_PIPE="${AUG_PIPE:-bgcfnc-norot}"
 AUG_P="${AUG_P:-0.3}"
 ADA_TARGET="${ADA_TARGET:-0.75}"
 FREEZED="${FREEZED:-0}"
+COND="${COND:-0}"
 INDEX_FILE="${INDEX_FILE:-}"
 KIMG="${KIMG:-3000}"
 SNAP="${SNAP:-15}"
@@ -169,6 +170,7 @@ exec "$PYTHON" train.py \
 	--resume="$RESUME_PKL" \
 	--resume-kimg="$RESUME_KIMG" \
 	--freezed="$FREEZED" \
+	--cond="$COND" \
 	--kimg="$KIMG" \
 	--tick=4 \
 	--snap="$SNAP" \

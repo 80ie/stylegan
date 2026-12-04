@@ -171,6 +171,17 @@ def interp_keys(keys, t: float, kind: str):
     )
 
 
+def class_labels(G, n: int, cls, repeat: int = 1):
+    """One-hot labels for n tiles (each repeated): all class cls, or cycling through the classes. None if unconditional."""
+    import torch
+    import torch.nn.functional as F
+
+    if not G.c_dim:
+        return None
+    idx = torch.full([n], cls) if cls is not None else torch.arange(n) % G.c_dim
+    return F.one_hot(idx, G.c_dim).float().repeat_interleave(repeat, 0).to(G.mapping.fc0.weight.device)
+
+
 def run_walk(args) -> dict:
     if args.gpu:
         os.environ["CUDA_VISIBLE_DEVICES"] = args.gpu
@@ -222,7 +233,8 @@ def run_walk(args) -> dict:
         w_keys = None
         if args.space == "w":
             w_keys = [
-                G.mapping(z_keys.reshape(-1, z_dim), None, truncation_psi=args.psi, truncation_cutoff=args.trunc_cutoff)[:, 0]
+                G.mapping(z_keys.reshape(-1, z_dim), class_labels(G, n_tiles, args.cls, n_keys),
+                          truncation_psi=args.psi, truncation_cutoff=args.trunc_cutoff)[:, 0]
                 .reshape(n_tiles, n_keys, -1)
                 for G in Gs
             ]
@@ -242,12 +254,13 @@ def run_walk(args) -> dict:
     def render(G, gi, f):
         if args.path == "circle":
             ang = 2 * math.pi * f / n_frames
-            ws = G.mapping(za * math.cos(ang) + zb * math.sin(ang), None, truncation_psi=args.psi, truncation_cutoff=args.trunc_cutoff)
+            ws = G.mapping(za * math.cos(ang) + zb * math.sin(ang), class_labels(G, n_tiles, args.cls),
+                           truncation_psi=args.psi, truncation_cutoff=args.trunc_cutoff)
         elif args.space == "w":
             ws = interp_keys(w_keys[gi], f / frames_per_key, args.interp).unsqueeze(1).repeat(1, G.num_ws, 1)
         else:
             z = interp_keys(z_keys, f / frames_per_key, args.interp)
-            ws = G.mapping(z, None, truncation_psi=args.psi, truncation_cutoff=args.trunc_cutoff)
+            ws = G.mapping(z, class_labels(G, n_tiles, args.cls), truncation_psi=args.psi, truncation_cutoff=args.trunc_cutoff)
         imgs = torch.cat([G.synthesis(w, noise_mode=args.noise) for w in ws.split(8)])
         if box:
             x0, y0, x1, y1 = crop_px(box, imgs.shape[-1])
@@ -399,6 +412,8 @@ def main():
     w.add_argument("--psi", type=float, default=1.0, help="Truncation psi (default 1)")
     w.add_argument("--trunc-cutoff", type=int, default=None, help="Truncate only the first N ws")
     w.add_argument("--noise", choices=["const", "random", "none"], default="const")
+    w.add_argument("--class", dest="cls", type=int, default=None,
+                   help="Class for conditional snapshots (default: tiles cycle through classes)")
     w.add_argument("--shuffle-seed", type=int, default=None, help="Shuffle keyframe order")
     w.add_argument("--gpu", default="1", help="CUDA_VISIBLE_DEVICES (default 1)")
     w.set_defaults(func=run_walk)
