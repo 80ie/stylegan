@@ -35,6 +35,8 @@ BASE_PKL="${BASE_PKL:-$FFHQ_PKL}"
 
 if [[ "${RESUME:-}" == "ffhq" ]]; then
 	RESUME_PKL="$FFHQ_PKL"
+elif [[ -f "${RESUME:-}" ]]; then
+	RESUME_PKL="$(realpath "$RESUME")" # train.py runs from stylegan3/.
 elif [[ -n "${RESUME:-}" ]]; then
 	RESUME_PKL="$RESUME"
 else
