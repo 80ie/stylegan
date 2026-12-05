@@ -1,0 +1,5 @@
+/.idea
+/_screenshots
+/runs
+/stylegan3_v1
+**/__pycache__/**
