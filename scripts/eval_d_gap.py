@@ -1,32 +1,30 @@
 #!/usr/bin/env python3
-"""Evaluate D(train) vs D(near_unseen) vs D(fake_G) on StyleGAN snapshots.
+"""Evaluate D(train) vs D(held-out) vs D(fake_G) on StyleGAN snapshots.
+
+Train pages are drawn from the run's --index-file, held-out pages from <prefix>-heldout.json beside it (as written
+by pack_mags_dataset.py for <prefix>-weighted.json). Conditional runs score reals with their dataset.json labels and
+fakes with the train sample's labels. r_v = (train - heldout) / (train - fake) is the ADA paper's overfitting measure.
 
 Appends results to <run_dir>/eval-d-gap.jsonl (skipping snapshots already recorded
-unless --force is passed). Defaults to GPU 1 so training on GPU 0 is undisturbed.
+unless --force is passed). Defaults to GPU 1.
 
 Usage:
-  scripts/eval_d_gap.py stylegan3/runs/ohx-color/00004-*
+  scripts/eval_d_gap.py stylegan3/runs/mags-color/00000-*
   scripts/eval_d_gap.py stylegan3/runs/ohx-color/00004-*/network-snapshot-001060.pkl
 """
 
 import argparse
 import glob
-import io
 import json
 import os
 import pickle
 import re
 import sys
 import time
-import zipfile
 
 import numpy as np
-from PIL import Image
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-STATS_PATH = os.path.join(ROOT, 'datasets/subsets/ohx_page_stats_wb.json')
-COLOR_ALL_PATH = os.path.join(ROOT, 'datasets/subsets/ohx-color-weighted.json')
-BW_PATH = os.path.join(ROOT, 'datasets/subsets/ohx-bw.json')
 
 
 def parse_kimg(pkl_name: str) -> int:
@@ -34,25 +32,17 @@ def parse_kimg(pkl_name: str) -> int:
     return int(m.group(1)) if m else -1
 
 
-def build_near_unseen_indices() -> list[int]:
-    stats = json.load(open(STATS_PATH))['rows']
-    color = set(json.load(open(COLOR_ALL_PATH)))
-    bw = set(json.load(open(BW_PATH)))
-    a = np.array([r[1:] for r in stats], dtype=np.float64)
-    c30, hue = a[:, 3], a[:, 7:]
-    n_hues = (hue >= 0.002).sum(1)
-    return [i for i in range(len(stats)) if i not in color and i not in bw and c30[i] >= 0.05 and n_hues[i] >= 3]
+def heldout_path(index_file: str | None) -> str | None:
+    if not index_file:
+        return None
+    path = re.sub(r'-weighted[^/]*\.json$', '-heldout.json', index_file)
+    return path if path != index_file and os.path.exists(path) else None
 
 
-def load_zip_images(zip_path: str, indices: list[int]) -> np.ndarray:
-    with zipfile.ZipFile(zip_path) as z:
-        fnames = sorted(n for n in z.namelist() if n.lower().endswith('.png'))
-        imgs = []
-        for idx in indices:
-            im = Image.open(io.BytesIO(z.read(fnames[idx]))).convert('RGB')
-            arr = np.asarray(im, dtype=np.uint8).transpose(2, 0, 1)  # CHW
-            imgs.append(arr)
-    return np.stack(imgs, axis=0)
+def load_split(dataset, pool: list[int], n: int, seed: int) -> tuple[np.ndarray, np.ndarray]:
+    idx = np.random.default_rng(seed).choice(pool, size=min(n, len(pool)), replace=False)
+    imgs, labels = zip(*(dataset[i] for i in idx))
+    return np.stack(imgs), np.stack(labels)
 
 
 def summarize(logits: np.ndarray) -> dict:
@@ -63,44 +53,39 @@ def summarize(logits: np.ndarray) -> dict:
     }
 
 
-def score_real(D, augment_pipe, imgs_u8: np.ndarray, batch: int, device, use_aug: bool) -> np.ndarray:
+def score_real(D, augment_pipe, imgs_u8: np.ndarray, labels: np.ndarray, batch: int, device, use_aug: bool) -> np.ndarray:
     import torch
 
     out = []
-    c = torch.zeros((batch, 0), device=device)
     with torch.no_grad():
         for i in range(0, len(imgs_u8), batch):
-            x = torch.from_numpy(imgs_u8[i : i + batch]).to(device=device, dtype=torch.float32)
-            x = x / 127.5 - 1.0
+            x = torch.from_numpy(imgs_u8[i : i + batch]).to(device=device, dtype=torch.float32) / 127.5 - 1.0
+            c = torch.from_numpy(labels[i : i + batch]).to(device)
             if use_aug and augment_pipe is not None:
                 x = augment_pipe(x)
-            cb = c[: x.shape[0]]
-            logits = D(x, cb).squeeze(-1)
-            out.append(logits.cpu().numpy())
+            out.append(D(x, c).squeeze(-1).cpu().numpy())
     return np.concatenate(out, axis=0)
 
 
-def score_fake(G_ema, D, augment_pipe, n: int, batch: int, seed: int, device, use_aug: bool) -> np.ndarray:
+def score_fake(G_ema, D, augment_pipe, labels: np.ndarray, batch: int, seed: int, device, use_aug: bool) -> np.ndarray:
     import torch
 
     rng = torch.Generator(device=device).manual_seed(seed)
-    c = torch.zeros((batch, 0), device=device)
     out = []
     with torch.no_grad():
-        for i in range(0, n, batch):
-            bs = min(batch, n - i)
-            z = torch.randn((bs, G_ema.z_dim), generator=rng, device=device)
-            cb = c[:bs]
-            x = G_ema(z, cb)
+        for i in range(0, len(labels), batch):
+            c = torch.from_numpy(labels[i : i + batch]).to(device)
+            z = torch.randn((c.shape[0], G_ema.z_dim), generator=rng, device=device)
+            x = G_ema(z, c)
             if use_aug and augment_pipe is not None:
                 x = augment_pipe(x)
-            logits = D(x, cb).squeeze(-1)
-            out.append(logits.cpu().numpy())
+            out.append(D(x, c).squeeze(-1).cpu().numpy())
     return np.concatenate(out, axis=0)
 
 
 def eval_snapshot(pkl_path: str, n: int, batch: int, seed: int, device, cache: dict) -> dict:
     import torch
+    from training.dataset import ImageFolderDataset
 
     run_dir = os.path.dirname(pkl_path)
     opts_path = os.path.join(run_dir, 'training_options.json')
@@ -120,39 +105,27 @@ def eval_snapshot(pkl_path: str, n: int, batch: int, seed: int, device, cache: d
     ts_kwargs = opts.get('training_set_kwargs') or data.get('training_set_kwargs') or {}
     zip_path = ts_kwargs.get('path')
     index_file = ts_kwargs.get('index_file')
+    held_file = heldout_path(index_file)
+    use_labels = D.c_dim > 0
 
-    rng = np.random.default_rng(seed)
-
-    if index_file and os.path.exists(index_file):
-        train_pool = sorted(set(json.load(open(index_file))))
-    else:
-        with zipfile.ZipFile(zip_path) as z:
-            n_total = sum(1 for name in z.namelist() if name.lower().endswith('.png'))
-        train_pool = list(range(n_total))
-
-    train_key = (zip_path, index_file, n, seed)
-    if train_key not in cache:
-        train_idx = rng.choice(train_pool, size=min(n, len(train_pool)), replace=False).tolist()
-        cache[train_key] = load_zip_images(zip_path, train_idx)
-    train_imgs = cache[train_key]
-
-    near_imgs = None
-    if index_file and os.path.exists(STATS_PATH):
-        near_key = (zip_path, 'near_unseen', n, seed)
-        if near_key not in cache:
-            near_pool = build_near_unseen_indices()
-            near_idx = np.random.default_rng(seed + 1).choice(near_pool, size=min(n, len(near_pool)), replace=False).tolist()
-            cache[near_key] = load_zip_images(zip_path, near_idx)
-        near_imgs = cache[near_key]
+    key = (zip_path, index_file, n, seed, use_labels)
+    if key not in cache:
+        dataset = ImageFolderDataset(zip_path, use_labels=use_labels)
+        train_pool = sorted(set(json.load(open(index_file)))) if index_file else list(range(len(dataset)))
+        train = load_split(dataset, train_pool, n, seed)
+        held = load_split(dataset, json.load(open(held_file)), n, seed + 1) if held_file else None
+        cache[key] = train, held
+    (train_imgs, train_labels), held = cache[key]
 
     def run_mode(use_aug: bool) -> dict:
-        tr = summarize(score_real(D, aug, train_imgs, batch, device, use_aug))
-        fk = summarize(score_fake(G_ema, D, aug, n, batch, seed + 2, device, use_aug))
+        tr = summarize(score_real(D, aug, train_imgs, train_labels, batch, device, use_aug))
+        fk = summarize(score_fake(G_ema, D, aug, train_labels, batch, seed + 2, device, use_aug))
         res = {'train': tr, 'fake': fk, 'gap_train_fake': tr['mean'] - fk['mean']}
-        if near_imgs is not None:
-            nu = summarize(score_real(D, aug, near_imgs, batch, device, use_aug))
+        if held is not None:
+            nu = summarize(score_real(D, aug, *held, batch, device, use_aug))
             res['near_unseen'] = nu
             res['gap_train_unseen'] = tr['mean'] - nu['mean']
+            res['r_v'] = res['gap_train_unseen'] / res['gap_train_fake']
         return res
 
     noaug = run_mode(False)
@@ -167,6 +140,7 @@ def eval_snapshot(pkl_path: str, n: int, batch: int, seed: int, device, cache: d
         'augment_p': aug_p,
         'n': n,
         'seed': seed,
+        'heldout_file': held_file,
         'noaug': noaug,
         'aug': with_aug,
         'timestamp': time.time(),
@@ -186,7 +160,7 @@ def collect_targets(paths: list[str]) -> list[tuple[str, list[str]]]:
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('paths', nargs='+', help='Run directories and/or snapshot .pkl files')
     ap.add_argument('--gpu', default='1', help='CUDA_VISIBLE_DEVICES value (default: 1)')
     ap.add_argument('--n', type=int, default=128, help='Images per split (default: 128)')
@@ -207,7 +181,7 @@ def main():
     for run_dir, pkls in collect_targets(args.paths):
         out_path = os.path.join(run_dir, 'eval-d-gap.jsonl')
         existing: dict[str, dict] = {}
-        if os.path.exists(out_path) and not args.force:
+        if os.path.exists(out_path):
             with open(out_path) as f:
                 for line in f:
                     if line.strip():
@@ -219,9 +193,6 @@ def main():
             print(f'[skip] {os.path.basename(run_dir)}: all {len(pkls)} snapshots already evaluated', flush=True)
             continue
 
-        if args.force and os.path.exists(out_path):
-            existing = {}
-
         for pkl in todo:
             t0 = time.time()
             rec = eval_snapshot(pkl, args.n, args.batch, args.seed, device, cache)
@@ -230,12 +201,13 @@ def main():
             with open(out_path, 'w') as f:
                 for r in rows:
                     f.write(json.dumps(r) + '\n')
-            nu = rec['noaug'].get('near_unseen')
-            nu_str = f" near={nu['mean']:+.2f}({nu['sign']:.2f}) gap={rec['noaug']['gap_train_unseen']:+.2f}" if nu else ''
+            m = rec['noaug']
+            nu = m.get('near_unseen')
+            nu_str = f" heldout={nu['mean']:+.2f}({nu['sign']:.2f}) gap={m['gap_train_unseen']:+.2f} r_v={m['r_v']:.3f}" if nu else ''
             print(
                 f"[ok] {os.path.basename(run_dir)}/{rec['snapshot_pkl']} ({time.time() - t0:.1f}s) "
-                f"noaug: train={rec['noaug']['train']['mean']:+.2f}({rec['noaug']['train']['sign']:.2f})"
-                f"{nu_str} fake={rec['noaug']['fake']['mean']:+.2f}",
+                f"noaug: train={m['train']['mean']:+.2f}({m['train']['sign']:.2f})"
+                f"{nu_str} fake={m['fake']['mean']:+.2f}",
                 flush=True,
             )
 
