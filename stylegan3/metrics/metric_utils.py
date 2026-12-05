@@ -21,8 +21,9 @@ import dnnlib
 #----------------------------------------------------------------------------
 
 class MetricOptions:
-    def __init__(self, G=None, G_kwargs={}, dataset_kwargs={}, num_gpus=1, rank=0, device=None, progress=None, cache=True):
+    def __init__(self, G=None, G_kwargs={}, dataset_kwargs={}, num_gpus=1, rank=0, device=None, progress=None, cache=True, gpu_shares=None):
         assert 0 <= rank < num_gpus
+        assert gpu_shares is None or len(gpu_shares) == num_gpus
         self.G              = G
         self.G_kwargs       = dnnlib.EasyDict(G_kwargs)
         self.dataset_kwargs = dnnlib.EasyDict(dataset_kwargs)
@@ -31,6 +32,7 @@ class MetricOptions:
         self.device         = device if device is not None else torch.device('cuda', rank)
         self.progress       = progress.sub() if progress is not None and rank == 0 else ProgressMonitor()
         self.cache          = cache
+        self.gpu_shares     = gpu_shares if gpu_shares is not None else [1] * num_gpus # Relative speed of each GPU, for splitting generator work.
 
 #----------------------------------------------------------------------------
 
@@ -108,16 +110,16 @@ class FeatureStats:
             self.raw_mean += x64.sum(axis=0)
             self.raw_cov += x64.T @ x64
 
-    def append_torch(self, x, num_gpus=1, rank=0):
+    def append_torch(self, x, num_gpus=1, rank=0, counts=None):
         assert isinstance(x, torch.Tensor) and x.ndim == 2
         assert 0 <= rank < num_gpus
         if num_gpus > 1:
             ys = []
             for src in range(num_gpus):
-                y = x.clone()
+                y = x.clone() if counts is None or src == rank else x.new_empty([counts[src], x.shape[1]])
                 torch.distributed.broadcast(y, src=src)
                 ys.append(y)
-            x = torch.stack(ys, dim=1).flatten(0, 1) # interleave samples
+            x = torch.stack(ys, dim=1).flatten(0, 1) if counts is None else torch.cat(ys)
         self.append(x.cpu().numpy())
 
     def get_all(self):
@@ -262,10 +264,14 @@ def compute_feature_stats_for_generator(opts, detector_url, detector_kwargs, rel
     progress = opts.progress.sub(tag='generator features', num_items=stats.max_items, rel_lo=rel_lo, rel_hi=rel_hi)
     detector = get_feature_detector(url=detector_url, device=opts.device, num_gpus=opts.num_gpus, rank=opts.rank, verbose=progress.verbose)
 
+    # Each step generates batch_size images per GPU on average, split by gpu_shares.
+    shares = np.asarray(opts.gpu_shares, dtype=np.float64)
+    counts = [max(1, int(round(n))) * batch_gen for n in shares / shares.sum() * opts.num_gpus * batch_size / batch_gen]
+
     # Main loop.
     while not stats.is_full():
         images = []
-        for _i in range(batch_size // batch_gen):
+        for _i in range(counts[opts.rank] // batch_gen):
             z = torch.randn([batch_gen, G.z_dim], device=opts.device)
             img = G(z=z, c=next(c_iter), **opts.G_kwargs)
             img = (img * 127.5 + 128).clamp(0, 255).to(torch.uint8)
@@ -274,7 +280,7 @@ def compute_feature_stats_for_generator(opts, detector_url, detector_kwargs, rel
         if images.shape[1] == 1:
             images = images.repeat([1, 3, 1, 1])
         features = detector(images, **detector_kwargs)
-        stats.append_torch(features, num_gpus=opts.num_gpus, rank=opts.rank)
+        stats.append_torch(features, num_gpus=opts.num_gpus, rank=opts.rank, counts=counts)
         progress.update(stats.num_items)
     return stats
 

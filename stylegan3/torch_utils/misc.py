@@ -109,15 +109,20 @@ def profiled_function(fn):
 # indefinitely, shuffling items as it goes.
 
 class InfiniteSampler(torch.utils.data.Sampler):
-    def __init__(self, dataset, rank=0, num_replicas=1, shuffle=True, seed=0, window_size=0.5):
+    def __init__(self, dataset, rank=0, num_replicas=1, shuffle=True, seed=0, window_size=0.5, shares=None):
         assert len(dataset) > 0
         assert num_replicas > 0
         assert 0 <= rank < num_replicas
         assert 0 <= window_size <= 1
         super().__init__()
+        # Rank r takes shares[r] of every sum(shares) consecutive indices, so uneven per-GPU batches still sample uniformly.
+        shares = np.ones(num_replicas, dtype=np.int64) if shares is None else np.asarray(shares, dtype=np.int64)
+        assert shares.shape == (num_replicas,) and shares.min() > 0
+        shares //= np.gcd.reduce(shares)
+        self.period = int(shares.sum())
+        self.start = int(shares[:rank].sum())
+        self.stop = self.start + int(shares[rank])
         self.dataset = dataset
-        self.rank = rank
-        self.num_replicas = num_replicas
         self.shuffle = shuffle
         self.seed = seed
         self.window_size = window_size
@@ -134,7 +139,7 @@ class InfiniteSampler(torch.utils.data.Sampler):
         idx = 0
         while True:
             i = idx % order.size
-            if idx % self.num_replicas == self.rank:
+            if self.start <= idx % self.period < self.stop:
                 yield order[i]
             if window >= 2:
                 j = (i - rnd.randint(window)) % order.size

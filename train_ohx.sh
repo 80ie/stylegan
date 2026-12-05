@@ -65,9 +65,9 @@ fi
 # MODE=solo : display-safe — pin everything to the non-display GPU,
 #             auto-detected (override with SOLO_GPU).
 MODE="${MODE:-duo}"
+# Match CUDA numbering to nvidia-smi/PCI order so SOLO_GPU and BATCH_SPLIT are stable.
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
 if [[ "$MODE" == "solo" ]]; then
-	# Match CUDA numbering to nvidia-smi/PCI order so SOLO_GPU is stable.
-	export CUDA_DEVICE_ORDER=PCI_BUS_ID
 	if [[ -z "${SOLO_GPU:-}" ]]; then
 		SOLO_GPU=$(nvidia-smi --query-gpu=index,display_active --format=csv,noheader 2>/dev/null |
 			awk -F', *' '$2=="Disabled"{print $1; exit}' || true)
@@ -80,6 +80,8 @@ if [[ "$MODE" == "solo" ]]; then
 	GPUS=1
 else
 	GPUS="${GPUS:-2}"
+	# GPU0 (4070 Ti S) is ~1.7x faster than GPU1 (5060 Ti); 20/12 balances --batch=32. Set empty for an equal split.
+	BATCH_SPLIT="${BATCH_SPLIT-20,12}"
 fi
 
 BATCH="${BATCH:-32}"
@@ -141,6 +143,9 @@ elif [[ "$AUG" == "ada" ]]; then
 fi
 
 EXTRA_ARGS=()
+if [[ -n "${BATCH_SPLIT:-}" && "$GPUS" -gt 1 ]]; then
+	EXTRA_ARGS+=(--batch-split="$BATCH_SPLIT")
+fi
 if [[ -n "$INDEX_FILE" ]]; then
 	EXTRA_ARGS+=(--index-file="$INDEX_FILE")
 fi

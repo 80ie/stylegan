@@ -396,16 +396,17 @@ class SynthesisBlock(torch.nn.Module):
 
         if in_channels != 0:
             self.conv0 = SynthesisLayer(in_channels, out_channels, w_dim=w_dim, resolution=resolution, up=2,
-                resample_filter=resample_filter, conv_clamp=conv_clamp, channels_last=self.channels_last, **layer_kwargs)
+                resample_filter=resample_filter, conv_clamp=conv_clamp, **layer_kwargs)
             self.num_conv += 1
 
+        # Contiguous weights: channels_last ones slow down the fused (inference) path.
         self.conv1 = SynthesisLayer(out_channels, out_channels, w_dim=w_dim, resolution=resolution,
-            conv_clamp=conv_clamp, channels_last=self.channels_last, **layer_kwargs)
+            conv_clamp=conv_clamp, **layer_kwargs)
         self.num_conv += 1
 
         if is_last or architecture == 'skip':
             self.torgb = ToRGBLayer(out_channels, img_channels, w_dim=w_dim,
-                conv_clamp=conv_clamp, channels_last=self.channels_last)
+                conv_clamp=conv_clamp)
             self.num_torgb += 1
 
         if in_channels != 0 and architecture == 'resnet':
@@ -419,11 +420,12 @@ class SynthesisBlock(torch.nn.Module):
         if ws.device.type != 'cuda':
             force_fp32 = True
         dtype = torch.float16 if self.use_fp16 and not force_fp32 else torch.float32
-        memory_format = torch.channels_last if self.channels_last and not force_fp32 else torch.contiguous_format
         if fused_modconv is None:
             fused_modconv = self.fused_modconv_default
         if fused_modconv == 'inference_only':
             fused_modconv = (not self.training)
+        # Fused modconv runs grouped convs, which are slower in channels_last.
+        memory_format = torch.channels_last if self.channels_last and not force_fp32 and not fused_modconv else torch.contiguous_format
 
         # Input.
         if self.in_channels == 0:

@@ -50,9 +50,6 @@ def _should_use_custom_op(input):
     assert isinstance(input, torch.Tensor)
     if (not enabled) or (not torch.backends.cudnn.enabled):
         return False
-    if _use_pytorch_1_11_api:
-        # The work-around code doesn't work on PyTorch 1.11.0 onwards
-        return False
     if input.device.type != 'cuda':
         return False
     return True
@@ -173,6 +170,9 @@ def _conv2d_gradfix(transpose, weight_shape, stride, padding, output_padding, di
                 return c.contiguous(memory_format=(torch.channels_last if input.stride(1) == 1 else torch.contiguous_format))
 
             # General case => cuDNN.
+            if _use_pytorch_1_11_api:
+                weight = torch.empty(weight_shape, dtype=input.dtype, device=input.device, memory_format=(torch.channels_last if input.stride(1) == 1 else torch.contiguous_format))
+                return torch.ops.aten.convolution_backward(grad_output, input, weight, None, stride, padding, dilation, transpose, output_padding, groups, [False, True, False])[1]
             name = 'aten::cudnn_convolution_transpose_backward_weight' if transpose else 'aten::cudnn_convolution_backward_weight'
             flags = [torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic, torch.backends.cudnn.allow_tf32]
             return torch._C._jit_get_operation(name)(weight_shape, grad_output, input, padding, stride, dilation, groups, *flags)
