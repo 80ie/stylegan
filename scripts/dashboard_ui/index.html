@@ -84,15 +84,14 @@
     <main class="main">
       <!-- TAB 1: SCALARS -->
       <section id="tab-scalars" class="tab-panel active">
-        <div class="card mb-12">
-          <div class="card-head">
-            <div class="card-title">
-              <span>Run Comparison</span>
-              <span class="card-subtitle">Highlighted cells differ across selected runs</span>
-            </div>
-            <button id="toggleCompareBtn" class="btn btn-sm">Hide</button>
+        <div class="glance mb-12">
+          <div class="glance-head">
+            <span class="glance-title">Current run</span>
+            <span id="glanceRunInfo" class="glance-run"></span>
+            <div class="topbar-spacer"></div>
+            <select id="glanceRunSelect" title="Run shown in the tiles"></select>
           </div>
-          <div id="compareTableWrap" class="table-wrap"></div>
+          <div id="glanceGrid" class="glance-grid"></div>
         </div>
 
         <div id="scalarGrid" class="chart-grid"></div>
@@ -103,6 +102,17 @@
             <select id="customMetricSelect"></select>
           </span>
           <button id="addCustomMetricBtn" class="btn btn-sm">+ Pin Chart</button>
+        </div>
+
+        <div class="card" style="margin-top:12px;">
+          <div class="card-head">
+            <div class="card-title">
+              <span>Run Comparison</span>
+              <span class="card-subtitle">Highlighted cells differ across selected runs</span>
+            </div>
+            <button id="toggleCompareBtn" class="btn btn-sm">Hide</button>
+          </div>
+          <div id="compareTableWrap" class="table-wrap"></div>
         </div>
       </section>
 

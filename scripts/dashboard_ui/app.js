@@ -80,6 +80,9 @@
     logScale: new Set(),
     customCharts: [],
     compareVisible: true,
+    glanceRun: "", // "" = auto
+    disk: null,
+    trainAlive: null, // a train.py is writing to this group; null = unknown
     autoRefreshSec: 0,
     autoRefreshTimer: null,
     // D-gap
@@ -191,6 +194,13 @@
     pageTextStyle: { color: "#bdae93" },
   };
 
+  const TIP_STYLE = {
+    backgroundColor: "rgba(40, 40, 40, 0.96)",
+    borderColor: "#665c54",
+    borderWidth: 1,
+    textStyle: { color: "#ebdbb2", fontSize: 11.5, fontFamily: "ui-monospace, monospace" },
+  };
+
   const fmtTipValue = (v) => (typeof v === "number" ? (Math.abs(v) >= 100 ? v.toFixed(1) : v.toFixed(4)) : v);
 
   function baseChartOption({ xName, yLog = false, series = [], extra = {} }) {
@@ -211,10 +221,7 @@
       backgroundColor: "transparent",
       tooltip: {
         trigger: "axis",
-        backgroundColor: "rgba(40, 40, 40, 0.96)",
-        borderColor: "#665c54",
-        borderWidth: 1,
-        textStyle: { color: "#ebdbb2", fontSize: 11.5, fontFamily: "ui-monospace, monospace" },
+        ...TIP_STYLE,
         axisPointer: { type: "cross", lineStyle: { color: "#7c6f64", width: 1 } },
         formatter: tipFormatter,
       },
@@ -316,11 +323,14 @@
     if (group !== state.group) {
       vid.snaps = null;
       vid.tlRuns = null;
+      state.glanceRun = "";
     }
     state.group = group;
     const data = await apiJson(`/api/group/${encodeURIComponent(group)}`);
     const prevNames = new Set(state.runs.map((r) => r.name));
     state.runs = data.runs || [];
+    state.disk = data.disk || null;
+    state.trainAlive = data.train_alive ?? null;
 
     if (resetSelection || state.selected.size === 0) {
       state.selected = new Set(state.runs.map((r) => r.name));
@@ -361,7 +371,7 @@
         const fids = r.metrics.fid50k_full || [];
         const lastFid = fids.length ? fids[fids.length - 1].value : null;
         const bestFid = fids.length ? Math.min(...fids.map((x) => x.value)) : null;
-        const isLive = r.age_sec != null && r.age_sec < 360;
+        const isLive = !isStale(r);
         const o = r.opts;
         const augStr = o.aug_mode === "ada" ? `ada ${o.ada_target}` : o.aug_mode === "fixed" ? `p=${o.augment_p}` : "noaug";
         const pills = [
@@ -420,6 +430,335 @@
           inst.dispatchAction({ type: on ? "highlight" : "downplay", seriesIndex: idx });
         }
       });
+    }
+  }
+
+
+  // --- At-a-glance tiles (current run) ---
+  const HEALTH = { windowKimg: 200, minEvals: 4, improvePct: -1, regressRatio: 1.05, gapWindowKimg: 400, gapRisePer100: 0.1 };
+  // A resume that changes one of these restarts the FID trend window.
+  const TREND_KEYS = ["gamma", "glr", "dlr", "aug_mode", "augment_p", "ada_target", "freezed", "subset"];
+  const STATUS_ICON = { green: "✓", amber: "≈", red: "✕", grey: "■", neutral: "…" };
+
+  const lastOf = (a) => (a && a.length ? a[a.length - 1] : null);
+  const finite = (a) => (a || []).filter((v) => v != null && Number.isFinite(v));
+  function median(a) {
+    if (!a.length) return null;
+    const v = [...a].sort((x, y) => x - y);
+    const m = v.length >> 1;
+    return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2;
+  }
+
+  function fmtDur(sec) {
+    if (sec == null || !Number.isFinite(sec)) return "—";
+    const m = Math.round(sec / 60);
+    if (m < 60) return `${m}m`;
+    const h = Math.floor(m / 60);
+    if (h < 48) return `${h}h ${String(m % 60).padStart(2, "0")}m`;
+    return `${Math.floor(h / 24)}d ${h % 24}h`;
+  }
+
+  const fmtGB = (b) => (b == null ? "—" : `${(b / 1e9).toFixed(b >= 1e10 ? 0 : 1)} GB`);
+
+  const tickSec = (run) => median(finite((run.series["Timing/sec_per_tick"] || []).slice(-10)));
+  // Ticks arrive every sec_per_tick plus snapshot/FID maintenance; allow for both.
+  const isStale = (run) => run.age_sec == null || run.age_sec > 2.5 * (tickSec(run) ?? 600) + 600;
+
+  function lineageSegments(run) {
+    // The run plus the runs it resumed from, oldest first; each parent ends at its child's resume kimg.
+    const segs = [];
+    const seen = new Set();
+    let hi = Infinity;
+    for (let r = run; r && !seen.has(r.name); r = getRunByName(r.opts.resume_run)) {
+      seen.add(r.name);
+      segs.unshift({ run: r, hi });
+      hi = r.opts.resume_kimg ?? 0;
+    }
+    return segs;
+  }
+
+  function lineagePoints(segs, pick) {
+    // A child's point replaces its parent's at the same kimg.
+    const byK = new Map();
+    for (const { run, hi } of segs) {
+      for (const p of pick(run)) if (p.kimg != null && p.kimg <= hi) byK.set(p.kimg, p);
+    }
+    return [...byK.values()].sort((a, b) => a.kimg - b.kimg);
+  }
+
+  function trendStart(segs) {
+    for (let i = segs.length - 1; i > 0; i--) {
+      const a = segs[i - 1].run.opts;
+      const b = segs[i].run.opts;
+      const keys = TREND_KEYS.filter((k) => String(a[k]) !== String(b[k]));
+      if (keys.length) return { kimg: b.resume_kimg ?? 0, keys };
+    }
+    return null;
+  }
+
+  function theilSen(pts) {
+    // Median pairwise slope: one noisy eval can't swing it.
+    const slopes = [];
+    for (let i = 0; i < pts.length; i++) {
+      for (let j = i + 1; j < pts.length; j++) {
+        const dx = pts[j].kimg - pts[i].kimg;
+        if (dx > 0) slopes.push((pts[j].value - pts[i].value) / dx);
+      }
+    }
+    return median(slopes);
+  }
+
+  function fidTrend(fids, start) {
+    if (!fids.length) return { level: "neutral", label: "Warming up", reason: "no FID evals yet" };
+    const latest = lastOf(fids);
+    const best = fids.reduce((a, b) => (b.value < a.value ? b : a));
+    const sinceBest = fids.length - 1 - fids.indexOf(best);
+    const bestTxt = `best ${best.value.toFixed(2)} @ ${best.kimg}`;
+    if (latest.value >= best.value * HEALTH.regressRatio && sinceBest >= 2) {
+      const pct = ((latest.value / best.value - 1) * 100).toFixed(1);
+      return {
+        level: "red",
+        label: "Regressing",
+        reason: `FID ${latest.value.toFixed(2)}, +${pct}% vs ${bestTxt} (${latest.kimg - best.kimg} kimg ago)`,
+      };
+    }
+    const win = fids.filter((p) => p.kimg >= latest.kimg - HEALTH.windowKimg && (!start || p.kimg >= start.kimg));
+    if (win.length < HEALTH.minEvals) {
+      const why = start && win.length < fids.length ? ` since ${start.keys.join(", ")} changed @ ${start.kimg}` : "";
+      return { level: "neutral", label: "Warming up", reason: `${win.length}/${HEALTH.minEvals} FID evals${why} · ${bestTxt}` };
+    }
+    const rate = ((theilSen(win) * 100) / latest.value) * 100;
+    const reason = `FID ${rate > 0 ? "+" : "−"}${Math.abs(rate).toFixed(1)}% / 100 kimg over last ${latest.kimg - win[0].kimg} kimg · ${bestTxt}`;
+    return rate <= HEALTH.improvePct ? { level: "green", label: "Improving", reason } : { level: "amber", label: "Plateau", reason };
+  }
+
+  function classifyHealth(run, trend, alive) {
+    const o = run.opts;
+    const kimg = lastOf(run.series["Progress/kimg"]);
+    const was = { detail: `was ${trend.label.toLowerCase()}: ${trend.reason}` };
+    if (run.nonfinite && run.nonfinite.length) {
+      return { level: "red", label: "Diverged", reason: `non-finite ${run.nonfinite.join(", ")} @ ${Math.round(kimg)} kimg` };
+    }
+    if (kimg == null) {
+      return alive ? { level: "neutral", label: "Starting", reason: "train.py running, no tick logged yet" }
+        : { level: "grey", label: "Stopped", reason: "no ticks logged" };
+    }
+    if (o.total_kimg != null && kimg >= o.total_kimg) {
+      return { level: "grey", label: "Finished", reason: `reached ${o.total_kimg} kimg`, ...was };
+    }
+    const stale = isStale(run);
+    if (stale && alive) {
+      return {
+        level: "red",
+        label: "Stalled",
+        reason: `no tick for ${fmtDur(run.age_sec)} (normally every ~${fmtDur(tickSec(run))}) but train.py is still running`,
+        ...was,
+      };
+    }
+    if (stale || alive === false) return { level: "grey", label: "Stopped", reason: `last tick ${fmtAge(run.age_sec)} ago`, ...was };
+    return trend;
+  }
+
+  function sparkOption(data, { name, fmt, markX = null }) {
+    return {
+      animation: false,
+      grid: { left: 3, right: 5, top: 5, bottom: 3 },
+      xAxis: { type: "value", show: false, min: "dataMin", max: "dataMax" },
+      yAxis: { type: "value", show: false, scale: true },
+      tooltip: { trigger: "axis", ...TIP_STYLE, axisPointer: { type: "line", lineStyle: { color: "#7c6f64" } }, formatter: (ps) => fmt(ps[0].value) },
+      series: [
+        {
+          name,
+          type: "line",
+          data,
+          showSymbol: false,
+          lineStyle: { width: 1.5, color: "#a89984" },
+          itemStyle: { color: "#a89984" },
+          markLine: markX == null ? undefined : {
+            silent: true, symbol: "none", label: { show: false },
+            lineStyle: { color: "#7c6f64", type: "dashed" }, data: [{ xAxis: markX }],
+          },
+        },
+        { name, type: "scatter", data: data.slice(-1), symbolSize: 8, itemStyle: { color: "#83a598" }, tooltip: { show: false } },
+      ],
+    };
+  }
+
+  function autoGlanceRun() {
+    // The run train.py is writing to, else the most recently updated one.
+    if (state.trainAlive && state.runs.length) return lastOf(state.runs);
+    return state.runs.reduce((a, b) => (a && (a.last_ts ?? 0) >= (b.last_ts ?? 0) ? a : b), null);
+  }
+
+  function renderGlance() {
+    const auto = autoGlanceRun();
+    const run = getRunByName(state.glanceRun) || auto;
+    const sel = $("glanceRunSelect");
+    sel.innerHTML = `<option value="">auto${auto ? ` (${auto.short})` : ""}</option>` +
+      [...state.runs].reverse().map((r) => `<option value="${esc(r.name)}">${esc(r.short)}</option>`).join("");
+    sel.value = run && state.glanceRun ? state.glanceRun : "";
+
+    const grid = $("glanceGrid");
+    if (!run) {
+      $("glanceRunInfo").innerHTML = "";
+      grid.innerHTML = `<div class="empty-state">No runs in this group.</div>`;
+      return;
+    }
+
+    const s = run.series;
+    const o = run.opts;
+    const segs = lineageSegments(run);
+    const start = trendStart(segs);
+    const fids = lineagePoints(segs, (r) => r.metrics.fid50k_full || []);
+    // Only the group's newest run can belong to a live train.py; null = unknown.
+    const alive = run === lastOf(state.runs) ? state.trainAlive : false;
+    const live = !isStale(run) && alive !== false;
+    const health = classifyHealth(run, fidTrend(fids, start), alive);
+    const kimg = lastOf(s["Progress/kimg"]) ?? o.resume_kimg ?? 0;
+    const spkRows = (s["Timing/sec_per_kimg"] || []).map((v, i) => [(s["Progress/kimg"] || [])[i], v]).slice(1)
+      .filter(([k, v]) => k != null && v != null);
+    const spkNow = median(spkRows.slice(-5).map((p) => p[1]));
+    const spkRun = median(spkRows.map((p) => p[1]));
+    const tick = lastOf(s["Progress/tick"]);
+
+    $("glanceRunInfo").innerHTML = `<strong>${esc(run.short)}</strong>
+      ${live ? `<span class="live-dot"></span><span>live</span>` : `<span>${esc(health.label.toLowerCase())}</span>`}
+      ${tick != null ? `<span>· tick ${tick}</span>` : ""}
+      <span>· updated ${fmtAge(run.age_sec)} ago</span>
+      ${segs.length > 1 ? `<span>· resumed from ${segs.slice(0, -1).reverse().map((sg) => esc(sg.run.short)).join(" ← ")}</span>` : ""}`;
+
+    // FID
+    const latest = lastOf(fids);
+    const prev = fids.length > 1 ? fids[fids.length - 2] : null;
+    const bestF = fids.length ? fids.reduce((a, b) => (b.value < a.value ? b : a)) : null;
+    const snapK = (o.snapshot_ticks || 0) * (o.kimg_per_tick || 0);
+    const lastPklK = run.pkls.length ? parseInt(lastOf(run.pkls).match(/(\d+)\.pkl$/)[1], 10) : o.resume_kimg;
+    let nextEval = "";
+    if (live && snapK && lastPklK != null) {
+      const nextK = lastPklK + snapK;
+      nextEval = nextK <= kimg ? "evaluating now" : `next eval @ ${nextK} · ~${fmtDur((nextK - kimg) * spkNow)}`;
+    }
+    let fidDelta = "";
+    if (latest && prev) {
+      const d = latest.value - prev.value;
+      fidDelta = `<span class="${d < 0 ? "delta-good" : d > 0 ? "delta-bad" : ""}">${d > 0 ? "+" : d < 0 ? "−" : "±"}${Math.abs(d).toFixed(2)}</span> vs prev eval`;
+    }
+
+    // Progress
+    const total = o.total_kimg;
+    const pct = total ? Math.min(100, (kimg / total) * 100) : null;
+    const eta = live && total && spkNow ? ` · ETA ${fmtDur((total - kimg) * spkNow)}` : "";
+
+    // Elapsed: total_sec resets per process, so sum each lineage segment's last tick at or before its end.
+    const segSec = (r, hi) => {
+      const ks = r.series["Progress/kimg"] || [];
+      const ts = r.series["Timing/total_sec"] || [];
+      for (let i = ks.length - 1; i >= 0; i--) if (ks[i] != null && ks[i] <= hi + 1 && ts[i] != null) return ts[i];
+      return 0;
+    };
+    const extra = live ? run.age_sec || 0 : 0;
+    const runSec = segSec(run, Infinity) + extra;
+    const lineageSec = segs.reduce((acc, sg) => acc + segSec(sg.run, sg.hi), 0) + extra;
+    const t0 = run.timestamps[0] != null && s["Timing/total_sec"]?.[0] != null ? (run.timestamps[0] - s["Timing/total_sec"][0]) * 1000 : null;
+    const startedTxt = t0 ? new Date(t0).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" }) : "—";
+
+    // Speed
+    const slow = spkNow && spkRun && spkNow > spkRun * 1.2;
+
+    // Discriminator
+    const augP = lastOf(finite(s["Progress/augment"]));
+    const augTag = o.aug_mode === "ada" ? `ADA → ${o.ada_target}` : o.aug_mode === "fixed" ? "fixed" : "off";
+    const signR = lastOf(finite(s["Loss/signs/real"]));
+    const signF = lastOf(finite(s["Loss/signs/fake"]));
+    const gaps = lineagePoints(segs, (r) => r.dgap)
+      .map((p) => ({ kimg: p.kimg, v: p.noaug?.gap_train_unseen }))
+      .filter((p) => p.v != null);
+    // Single evals are noisy (±0.3); judge the gap by its slope over a long window.
+    const gapWin = gaps.filter((p) => p.kimg >= (lastOf(gaps)?.kimg ?? 0) - HEALTH.gapWindowKimg).map((p) => ({ kimg: p.kimg, value: p.v }));
+    const gapRate = gapWin.length >= HEALTH.minEvals ? theilSen(gapWin) * 100 : null;
+    const gapRising = gapRate != null && gapRate >= HEALTH.gapRisePer100;
+    const gapTxt = gaps.length
+      ? `mem gap ${lastOf(gaps).v.toFixed(2)}${gapRate != null ? ` · ${gapRate >= 0 ? "+" : "−"}${Math.abs(gapRate).toFixed(2)} / 100 kimg` : ` @ ${lastOf(gaps).kimg}`}`
+      : `<span class="muted">mem gap not evaluated</span>`;
+
+    // Snapshots & disk
+    const sizeOf = (key) => [...segs].reverse().map((sg) => sg.run[key]).find((v) => v != null) ?? 0;
+    const free = state.disk ? state.disk.free : null;
+    const remaining = total ? Math.max(0, total - kimg) : 0;
+    const imgK = (o.image_snapshot_ticks || 0) * (o.kimg_per_tick || 0);
+    const need = remaining && snapK && imgK ? (remaining / snapK) * sizeOf("pkl_bytes") + (remaining / imgK) * sizeOf("fakes_bytes") : 0;
+    const diskWarn = free != null && (need > free * 0.8 || free < 20e9);
+    const diskBad = free != null && need > free;
+    const fakes = run.images.filter((im) => im.kind === "fakes");
+    const latestImg = lastOf(fakes);
+    const nowSec = Date.now() / 1000;
+
+    const flag = (lvl, text) => `<div class="kpi-flag lvl-${lvl}"><span class="status-icon">▲</span>${text}</div>`;
+
+    grid.innerHTML = `
+      <div class="kpi kpi-wide kpi-status lvl-${health.level}">
+        <div class="kpi-label">Health</div>
+        <div class="status-line"><span class="status-icon">${STATUS_ICON[health.level]}</span><span class="kpi-value">${health.label}</span></div>
+        <div class="kpi-sub">${esc(health.reason)}</div>
+        ${health.detail ? `<div class="kpi-sub muted">${esc(health.detail)}</div>` : ""}
+        <div id="glance-spark-fid" class="kpi-spark tall"></div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">FID</div>
+        <div class="kpi-value">${latest ? latest.value.toFixed(2) : "—"}${latest && latest === bestF ? `<span class="kpi-badge">best</span>` : ""}</div>
+        <div class="kpi-sub">${fidDelta || (latest ? `@ ${latest.kimg} kimg` : "no evals yet")}</div>
+        ${bestF && latest !== bestF ? `<div class="kpi-sub">best ${bestF.value.toFixed(2)} @ ${bestF.kimg}</div>` : ""}
+        ${nextEval ? `<div class="kpi-sub">${nextEval}</div>` : ""}
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Progress</div>
+        <div class="kpi-value">${Math.round(kimg)}<span class="kpi-unit">${total ? `/ ${total} kimg` : "kimg"}</span></div>
+        ${pct != null ? `<div class="meter"><span style="width:${pct.toFixed(1)}%"></span></div>` : ""}
+        <div class="kpi-sub">${pct != null ? `${pct.toFixed(0)}%` : ""}${eta}</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Elapsed</div>
+        <div class="kpi-value">${fmtDur(runSec)}</div>
+        <div class="kpi-sub">${segs.length > 1 ? `lineage ${fmtDur(lineageSec)} · ${segs.length} runs` : "this run only"}</div>
+        <div class="kpi-sub">started ${startedTxt}</div>
+      </div>
+      <div class="kpi${slow ? " kpi-warn" : ""}">
+        <div class="kpi-label">Speed</div>
+        <div class="kpi-value">${spkNow != null ? spkNow.toFixed(0) : "—"}<span class="kpi-unit">s/kimg</span></div>
+        <div class="kpi-sub">run median ${spkRun != null ? spkRun.toFixed(0) : "—"} · tick ~${fmtDur(tickSec(run))}</div>
+        ${slow ? flag("amber", `${Math.round((spkNow / spkRun - 1) * 100)}% slower than run median`) : ""}
+        <div id="glance-spark-speed" class="kpi-spark"></div>
+      </div>
+      <div class="kpi${gapRising ? " kpi-warn" : ""}">
+        <div class="kpi-label">Discriminator</div>
+        <div class="kpi-value">${augP != null ? `p ${augP.toFixed(3)}` : "—"}<span class="kpi-unit">${augTag}</span></div>
+        <div class="kpi-sub">signs real ${fmtNum(signR)} · fake ${fmtNum(signF)}</div>
+        <div class="kpi-sub">${gapTxt}</div>
+        ${gapRising ? flag("amber", `memorization gap opening over last ${HEALTH.gapWindowKimg} kimg`) : ""}
+      </div>
+      <div class="kpi${diskWarn ? " kpi-warn" : ""}">
+        <div class="kpi-label">Snapshots &amp; disk</div>
+        <div class="kpi-value">${fmtGB(free)}<span class="kpi-unit">free</span></div>
+        ${need ? `<div class="kpi-sub">finishing needs ~${fmtGB(need)}</div>` : ""}
+        ${diskWarn ? flag(diskBad ? "red" : "amber", diskBad ? "not enough space to finish" : "disk getting tight") : ""}
+        <div class="kpi-sub">${latestImg ? `samples @ ${latestImg.kimg} · ${fmtAge(nowSec - latestImg.mtime)} ago` : "no samples yet"}</div>
+      </div>`;
+
+    if (fids.length > 1) {
+      ensureChart("glance-fid", $("glance-spark-fid")).setOption(
+        sparkOption(fids.map((p) => [p.kimg, p.value]), {
+          name: "FID",
+          fmt: ([k, v]) => `${k} kimg · FID <b>${v.toFixed(2)}</b>`,
+          markX: start ? start.kimg : null,
+        }),
+        true
+      );
+    }
+    if (spkRows.length > 1) {
+      ensureChart("glance-speed", $("glance-spark-speed")).setOption(
+        sparkOption(spkRows, { name: "sec/kimg", fmt: ([k, v]) => `${Math.round(k)} kimg · <b>${v.toFixed(1)}</b> s/kimg` }),
+        true
+      );
     }
   }
 
@@ -577,6 +916,7 @@
   }
 
   function renderScalars() {
+    renderGlance();
     renderCompareTable();
     populateCustomMetricSelect();
     const grid = $("scalarGrid");
@@ -1669,14 +2009,7 @@
   }
 
   function resumeLineage(run) {
-    // The run plus the chain of runs it resumed from, oldest first.
-    const chain = [];
-    const seen = new Set();
-    for (let r = run; r && !seen.has(r.name); r = getRunByName(r.opts.resume_run)) {
-      seen.add(r.name);
-      if (hasFakes(r)) chain.unshift(r.name);
-    }
-    return chain;
+    return lineageSegments(run).map((sg) => sg.run).filter(hasFakes).map((r) => r.name);
   }
 
   function videoPlan() {
@@ -2250,6 +2583,11 @@
     $("ignoreOutliersChk").addEventListener("change", (e) => {
       state.clipOutliers = e.target.checked;
       if (state.activeTab === "scalars") renderScalars();
+    });
+
+    $("glanceRunSelect").addEventListener("change", (e) => {
+      state.glanceRun = e.target.value;
+      renderGlance();
     });
 
     $("toggleCompareBtn").addEventListener("click", () => {

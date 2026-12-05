@@ -19,9 +19,11 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
+import math
 import mimetypes
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -145,6 +147,10 @@ def summarize_opts(opts: dict) -> dict:
         "index_file": idx_file,
         "resume": os.path.basename(resume) if resume else None,
         "resume_kimg": opts.get("resume_kimg"),
+        "total_kimg": opts.get("total_kimg"),
+        "kimg_per_tick": opts.get("kimg_per_tick"),
+        "snapshot_ticks": opts.get("network_snapshot_ticks"),
+        "image_snapshot_ticks": opts.get("image_snapshot_ticks"),
         "classes": dataset_classes(ts.get("path")) if ts.get("use_labels") else None,
     }
 
@@ -166,7 +172,13 @@ def load_run_payload(run_dir: str) -> dict:
         timestamps.append(row.get("timestamp"))
         for k in series_keys:
             v = row.get(k)
-            series[k].append(v["mean"] if isinstance(v, dict) and "mean" in v else None)
+            m = v["mean"] if isinstance(v, dict) and "mean" in v else None
+            # Browsers reject NaN/Infinity in JSON; non-finite last values are reported in "nonfinite".
+            series[k].append(m if m is None or math.isfinite(m) else None)
+    nonfinite = sorted(
+        k for k, v in (raw_stats[-1] if raw_stats else {}).items()
+        if isinstance(v, dict) and isinstance(v.get("mean"), float) and not math.isfinite(v["mean"])
+    )
 
     metrics: dict[str, list[dict]] = {}
     for mp in sorted(glob.glob(os.path.join(run_dir, "metric-*.jsonl"))):
@@ -175,7 +187,7 @@ def load_run_payload(run_dir: str) -> dict:
             m = re.search(r"network-snapshot-(\d+)\.pkl$", pkl)
             kimg = int(m.group(1)) if m else None
             for mk, mv in (row.get("results") or {}).items():
-                if mv is not None:
+                if mv is not None and math.isfinite(mv):
                     metrics.setdefault(mk, []).append({
                         "kimg": kimg,
                         "value": float(mv),
@@ -190,7 +202,8 @@ def load_run_payload(run_dir: str) -> dict:
         key=lambda r: (r.get("kimg", -1), r.get("snapshot_pkl", "")),
     )
 
-    pkls = [os.path.basename(p) for p in sorted(glob.glob(os.path.join(run_dir, "network-snapshot-*.pkl")))]
+    pkl_paths = sorted(glob.glob(os.path.join(run_dir, "network-snapshot-*.pkl")))
+    pkls = [os.path.basename(p) for p in pkl_paths]
 
     images = []
     reals_p = os.path.join(run_dir, "reals.png")
@@ -199,7 +212,8 @@ def load_run_payload(run_dir: str) -> dict:
     init_p = os.path.join(run_dir, "fakes_init.png")
     if os.path.exists(init_p):
         images.append({"name": "fakes_init.png", "kind": "init", "kimg": -1, "mtime": os.path.getmtime(init_p)})
-    for fp in sorted(glob.glob(os.path.join(run_dir, "fakes0*.png"))):
+    fakes_paths = sorted(glob.glob(os.path.join(run_dir, "fakes0*.png")))
+    for fp in fakes_paths:
         bn = os.path.basename(fp)
         images.append({"name": bn, "kind": "fakes", "kimg": parse_image_kimg(bn), "mtime": os.path.getmtime(fp)})
 
@@ -218,6 +232,7 @@ def load_run_payload(run_dir: str) -> dict:
         "short": run_short_name(name),
         "opts": summary,
         "series": series,
+        "nonfinite": nonfinite,
         "timestamps": timestamps,
         "metrics": metrics,
         "dgap": dgap,
@@ -225,6 +240,9 @@ def load_run_payload(run_dir: str) -> dict:
         "images": images,
         "last_ts": last_ts,
         "age_sec": age_sec,
+        # Latest file sizes, for projecting the disk the rest of the run needs.
+        "pkl_bytes": os.path.getsize(pkl_paths[-1]) if pkl_paths else None,
+        "fakes_bytes": os.path.getsize(fakes_paths[-1]) if fakes_paths else None,
     }
 
 
@@ -244,6 +262,30 @@ def list_groups() -> list[dict]:
             last = max(os.path.getmtime(p) for d in runs for p in (d, os.path.join(d, "log.txt")) if os.path.exists(p))
             groups.append({"name": entry, "count": len(runs), "mtime": last})
     return groups
+
+
+def training_alive(gdir: str) -> bool | None:
+    """Whether a train.py process has --outdir set to this group; None where /proc is unavailable."""
+    if not os.path.isdir("/proc"):
+        return None
+    target = os.path.realpath(gdir)
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv = f.read().decode(errors="replace").split("\0")
+            if not any(os.path.basename(a) == "train.py" for a in argv):
+                continue
+            outdir = None
+            for i, a in enumerate(argv):
+                if a.startswith("--outdir="):
+                    outdir = a[len("--outdir="):]
+                elif a == "--outdir" and i + 1 < len(argv):
+                    outdir = argv[i + 1]
+            if outdir and os.path.realpath(os.path.join(os.readlink(f"/proc/{pid}/cwd"), outdir)) == target:
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def get_tile_bytes(meta: dict, idx: int, out_size: int) -> tuple[bytes, str]:
@@ -606,10 +648,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     d for d in glob.glob(os.path.join(gdir, "*"))
                     if os.path.isdir(d) and os.path.exists(os.path.join(d, "training_options.json"))
                 )
+                disk = shutil.disk_usage(gdir)
                 return self.send_json({
                     "group": group,
                     "runs": [load_run_payload(d) for d in run_dirs],
                     "server_time": time.time(),
+                    "disk": {"free": disk.free, "total": disk.total},
+                    "train_alive": training_alive(gdir),
                 })
 
             if path.startswith("/api/hue/"):
