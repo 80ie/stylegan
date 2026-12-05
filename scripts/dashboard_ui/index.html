@@ -196,6 +196,11 @@
             <span id="imgColsVal" class="mono">4</span>
           </span>
 
+          <span class="field" id="imgClassField" style="display:none;">
+            <span>Class:</span>
+            <select id="imgClassSelect"></select>
+          </span>
+
           <div class="topbar-spacer"></div>
           <span id="imgGridInfo" class="mono" style="font-size:11.5px;color:var(--text-muted);"></span>
         </div>
@@ -272,6 +277,7 @@
               <div class="vid-row">
                 <label class="vid-field"><span>Seeds</span><input type="text" data-p="seeds" value="0-15" size="10"></label>
                 <label class="vid-field"><span>Grid</span><input type="text" data-p="grid" value="2x2" size="4"></label>
+                <label class="vid-field" id="vidClassField" style="display:none;"><span>Class</span><select id="vidClass"></select></label>
                 <label class="vid-field"><span>Sec / keyframe</span><input type="number" data-p="sec_per_key" value="2" min="0.1" step="0.1"></label>
                 <label class="vid-field"><span>FPS</span><input type="number" data-p="fps" value="30" min="1" max="120"></label>
                 <label class="vid-field"><span>Tile size</span>
@@ -323,6 +329,7 @@
                   <span class="vid-label">Latents</span>
                   <button id="vidTilesAll" class="btn btn-sm">All</button>
                   <button id="vidTilesNone" class="btn btn-sm">None</button>
+                  <span id="vidTileClasses" style="display:contents;"></span>
                   <span id="vidTileInfo" class="vid-hint"></span>
                 </div>
                 <div id="vidTilePicker" class="tile-picker"></div>

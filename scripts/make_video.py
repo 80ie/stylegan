@@ -412,7 +412,7 @@ def main():
     w.add_argument("--psi", type=float, default=1.0, help="Truncation psi (default 1)")
     w.add_argument("--trunc-cutoff", type=int, default=None, help="Truncate only the first N ws")
     w.add_argument("--noise", choices=["const", "random", "none"], default="const")
-    w.add_argument("--class", dest="cls", type=int, default=None,
+    w.add_argument("--class", "--cls", dest="cls", type=int, default=None,
                    help="Class for conditional snapshots (default: tiles cycle through classes)")
     w.add_argument("--shuffle-seed", type=int, default=None, help="Shuffle keyframe order")
     w.add_argument("--gpu", default="1", help="CUDA_VISIBLE_DEVICES (default 1)")

@@ -94,6 +94,7 @@
     imgSnapB: "",
     imgViewMode: "grid",
     imgCols: 4,
+    imgClass: "", // "" = all, else class index
     gridInfoA: null,
     gridInfoB: null,
     // Lightbox
@@ -305,7 +306,7 @@
       .map((g) => `<option value="${g.name}">${g.name} (${g.count})</option>`)
       .join("");
     if (!state.group && state.groups.length) {
-      state.group = state.groups[0].name;
+      state.group = state.groups.reduce((a, b) => (b.mtime > a.mtime ? b : a)).name; // most recently active
     }
     sel.value = state.group || "";
     if (state.group) await loadGroup(state.group, true);
@@ -894,6 +895,33 @@
 
     syncSnapDropdown("A");
     syncSnapDropdown("B");
+    syncImageClass();
+  }
+
+  function syncImageClass() {
+    const classes = runClasses(state.imgRunA);
+    $("imgClassField").style.display = classes ? "" : "none";
+    if (!classes || +state.imgClass >= classes.length) state.imgClass = "";
+    const sel = $("imgClassSelect");
+    sel.innerHTML = `<option value="">All</option>` + (classes || []).map((c, i) => `<option value="${i}">${esc(c)}</option>`).join("");
+    sel.value = state.imgClass;
+  }
+
+  // Conditional runs' snapshot grids give each row one class, cycling through the classes (setup_snapshot_image_grid).
+  const tileClass = (i, cols, n) => Math.floor(i / cols) % n;
+  const runClasses = (name) => (getRunByName(name) || {}).opts?.classes || null;
+  const esc = (v) => String(v).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]);
+
+  function tileClassName(i) {
+    const classes = runClasses(state.imgRunA);
+    return classes && state.gridInfoA ? classes[tileClass(i, state.gridInfoA.cols, classes.length)] : null;
+  }
+
+  function visibleTiles(count) {
+    const all = Array.from({ length: count }, (_, i) => i);
+    const classes = runClasses(state.imgRunA);
+    if (!classes || state.imgClass === "") return all;
+    return all.filter((i) => tileClass(i, state.gridInfoA.cols, classes.length) === +state.imgClass);
   }
 
   function syncSnapDropdown(which) {
@@ -985,13 +1013,15 @@
     const sig = [
       state.group, state.imgRunA, state.imgSnapA, state.gridInfoA.mtime,
       state.imgRunB, state.imgSnapB, state.gridInfoB ? state.gridInfoB.mtime : "",
-      state.imgViewMode, state.imgCols,
+      state.imgViewMode, state.imgCols, state.imgClass,
     ].join("|");
     if (sig === state.imgRenderSig && grid.children.length) return;
     state.imgRenderSig = sig;
 
     const count = hasB && state.gridInfoB ? Math.min(state.gridInfoA.count, state.gridInfoB.count) : state.gridInfoA.count;
-    infoEl.textContent = `${count} tiles · ${state.gridInfoA.tile_size}×${state.gridInfoA.tile_size} (${state.gridInfoA.cols}×${state.gridInfoA.rows})`;
+    const tiles = visibleTiles(count);
+    const shown = tiles.length === count ? count : `${tiles.length} of ${count}`;
+    infoEl.textContent = `${shown} tiles · ${state.gridInfoA.tile_size}×${state.gridInfoA.tile_size} (${state.gridInfoA.cols}×${state.gridInfoA.rows})`;
 
     const effectiveView = hasB ? state.imgViewMode : "grid";
     const cols = effectiveView === "pair" ? Math.max(1, Math.floor(state.imgCols / 2)) : state.imgCols;
@@ -1004,10 +1034,11 @@
     const thumbSize = cols <= 3 ? 512 : 384;
 
     const cards = [];
-    for (let i = 0; i < count; i++) {
+    for (const i of tiles) {
       const urlA = tileUrl(state.imgRunA, state.imgSnapA, i, thumbSize);
       const urlB = hasB ? tileUrl(state.imgRunB, state.imgSnapB, i, thumbSize) : "";
-      const tag = `#${String(i).padStart(2, "0")}`;
+      const cname = tileClassName(i);
+      const tag = `#${String(i).padStart(2, "0")}${cname ? ` · ${esc(cname)}` : ""}`;
 
       if (effectiveView === "pair") {
         cards.push(`<div class="tile-card" data-tile="${i}">
@@ -1163,7 +1194,8 @@
     const labelB = hasB ? `${runB ? runB.short : ""} / ${state.imgSnapB}` : "";
 
     const total = hasB && state.gridInfoB ? Math.min(state.gridInfoA.count, state.gridInfoB.count) : state.gridInfoA.count;
-    $("lbTitle").textContent = `Tile #${String(state.lbTileIdx).padStart(2, "0")} / ${total}`;
+    const cname = tileClassName(state.lbTileIdx);
+    $("lbTitle").textContent = `Tile #${String(state.lbTileIdx).padStart(2, "0")} / ${total}${cname ? ` · ${cname}` : ""}`;
     $("lbSnapBadge").textContent = hasB ? `A: ${labelA}   vs   B: ${labelB}` : labelA;
 
     // Native size serves the cached lossless tile
@@ -1322,7 +1354,9 @@
       state.imgRunB && state.gridInfoB
         ? Math.min(state.gridInfoA.count, state.gridInfoB.count)
         : state.gridInfoA.count;
-    state.lbTileIdx = (state.lbTileIdx + delta + total) % total;
+    const tiles = visibleTiles(total);
+    const pos = tiles.indexOf(state.lbTileIdx);
+    state.lbTileIdx = tiles[(pos + delta + tiles.length) % tiles.length];
     renderLightboxContent(false);
   }
 
@@ -1502,6 +1536,7 @@
     mode: "walk",
     walkRun: null,
     snaps: null, // ["run/pkl"]; null = default to the newest snapshot
+    cls: "", // walk class; "" = tiles cycle through the classes
     tlRuns: null, // Set of run names; null = default to the newest run
     tiles: new Set([0]),
     tilesAllPending: false,
@@ -1649,6 +1684,7 @@
     const fps = p.fps || 30;
     if (vid.mode === "walk") {
       if (!vid.snaps || !vid.snaps.length) return { error: "Pick at least one snapshot." };
+      p.cls = walkClasses() ? vid.cls : "";
       const nSeeds = parseSeedCount(p.seeds);
       if (!nSeeds) return { error: "Seeds: use a list like 0-15,42." };
       const grid = parseGrid(p.grid);
@@ -1761,7 +1797,16 @@
           })
           .join("")
       : "";
+
+    const classes = walkClasses();
+    $("vidClassField").style.display = classes ? "" : "none";
+    if (!classes || +vid.cls >= classes.length) vid.cls = "";
+    $("vidClass").innerHTML =
+      `<option value="">cycle per tile</option>` + (classes || []).map((c, i) => `<option value="${i}">${esc(c)}</option>`).join("");
+    $("vidClass").value = vid.cls;
   }
+
+  const walkClasses = () => (vid.snaps || []).map((k) => runClasses(splitSnap(k)[0])).find(Boolean) || runClasses(vid.walkRun);
 
   function syncVidTimelapse() {
     const runs = state.runs.filter(hasFakes);
@@ -1787,6 +1832,7 @@
     const run = getRunByName(names[names.length - 1]) || state.runs.filter(hasFakes).slice(-1)[0];
     if (!run) {
       picker.innerHTML = "";
+      $("vidTileClasses").innerHTML = "";
       vid.tileSrc = null;
       $("vidTileInfo").textContent = "";
       return;
@@ -1811,6 +1857,9 @@
           <img src="${tileUrl(run.name, im.name, i, 160)}" loading="lazy" alt="Latent ${i}">
           <span class="tile-badge">#${String(i).padStart(2, "0")}</span>
         </button>`).join("");
+      $("vidTileClasses").innerHTML = (runClasses(run.name) || [])
+        .map((c, i) => `<button class="btn btn-sm" data-tclass="${i}" title="Latents in the ${esc(c)} rows">${esc(c)}</button>`)
+        .join("");
     }
     const { info } = vid.tileSrc;
     if (vid.tilesAllPending) {
@@ -1825,7 +1874,12 @@
 
   function describeSources(m) {
     if (!m || !m.params) return "";
-    if (m.mode === "walk") return (m.params.snap || []).map(snapLabel).join(", ");
+    if (m.mode === "walk") {
+      const snaps = m.params.snap || [];
+      const names = snaps.map((k) => runClasses(splitSnap(k)[0])).find(Boolean);
+      const cls = m.params.cls == null ? "" : ` · ${esc((names && names[m.params.cls]) || `class ${m.params.cls}`)}`;
+      return snaps.map(snapLabel).join(", ") + cls;
+    }
     const runs = (m.params.runs || []).map((r) => (getRunByName(r) || { short: r.slice(0, 5) }).short);
     const span = runs.length > 1 ? `${runs[0]}–${runs[runs.length - 1]}` : runs[0] || "";
     return `${span} · latents ${m.params.tiles}`;
@@ -1888,6 +1942,7 @@
     writeParams(vidForm(m.mode), m.params);
     if (m.mode === "walk") {
       vid.snaps = (m.params.snap || []).slice();
+      vid.cls = m.params.cls == null ? "" : String(m.params.cls);
       if (vid.snaps.length) vid.walkRun = splitSnap(vid.snaps[0])[0];
     } else {
       vid.tlRuns = new Set(m.params.runs || []);
@@ -2056,6 +2111,20 @@
       vid.tiles.clear();
       syncTilePicker();
     });
+    $("vidTileClasses").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-tclass]");
+      const classes = vid.tileSrc && runClasses(vid.tileSrc.run);
+      if (!b || !classes) return;
+      const { count, cols } = vid.tileSrc.info;
+      vid.tiles = new Set(
+        Array.from({ length: count }, (_, i) => i).filter((i) => tileClass(i, cols, classes.length) === +b.dataset.tclass)
+      );
+      syncTilePicker();
+    });
+    $("vidClass").addEventListener("change", (e) => {
+      vid.cls = e.target.value;
+      renderVidEstimate();
+    });
     $("vidRenderBtn").addEventListener("click", startVideo);
     $("vidCancelBtn").addEventListener("click", async () => {
       try {
@@ -2223,6 +2292,7 @@
     $("imgRunASelect").addEventListener("change", (e) => {
       state.imgRunA = e.target.value;
       syncSnapDropdown("A");
+      syncImageClass();
       renderImages();
     });
     $("imgSnapASelect").addEventListener("change", (e) => {
@@ -2254,6 +2324,11 @@
         $("imgViewModeGroup").querySelectorAll("button").forEach((x) => x.classList.toggle("active", x === b));
         renderImages();
       });
+    });
+
+    $("imgClassSelect").addEventListener("change", (e) => {
+      state.imgClass = e.target.value;
+      renderImages();
     });
 
     $("imgColsSlider").addEventListener("input", (e) => {

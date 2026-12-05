@@ -26,6 +26,7 @@ import subprocess
 import sys
 import threading
 import time
+import zipfile
 from urllib.parse import parse_qs, unquote, urlparse
 
 import numpy as np
@@ -51,6 +52,8 @@ _TILE_CACHE_MAX = 320
 
 _HUE_LOCK = threading.Lock()
 _HUE_CACHE: dict[tuple, list[float]] = {}
+
+_CLASSES_CACHE: dict[tuple, list[str] | None] = {}
 
 _GPU_LOCK = threading.Lock()
 _GPU_CACHE: dict = {"ts": 0.0, "data": {"gpus": [], "error": None}}
@@ -82,6 +85,31 @@ def run_short_name(name: str) -> str:
 def parse_image_kimg(fname: str) -> int | None:
     m = re.match(r"^fakes(\d+)\.png$", fname)
     return int(m.group(1)) if m else None
+
+
+def dataset_classes(path: str | None) -> list[str] | None:
+    """Class names from dataset.json ("classes", else 0..N-1), cached by mtime; None if unlabeled or unreadable."""
+    try:
+        key = (path, os.path.getmtime(path))
+    except (OSError, TypeError):
+        return None
+    if key not in _CLASSES_CACHE:
+        try:
+            if os.path.isdir(path):
+                with open(os.path.join(path, "dataset.json")) as f:
+                    data = json.load(f)
+            else:
+                with zipfile.ZipFile(path) as z:
+                    data = json.loads(z.read("dataset.json"))
+            names = data.get("classes")
+            if not names and data.get("labels"):
+                labels = [lab for _, lab in data["labels"]]
+                n = len(labels[0]) if isinstance(labels[0], list) else max(labels) + 1
+                names = [str(i) for i in range(n)]
+            _CLASSES_CACHE[key] = names or None
+        except (OSError, KeyError, ValueError, zipfile.BadZipFile):
+            _CLASSES_CACHE[key] = None
+    return _CLASSES_CACHE[key]
 
 
 def summarize_opts(opts: dict) -> dict:
@@ -117,6 +145,7 @@ def summarize_opts(opts: dict) -> dict:
         "index_file": idx_file,
         "resume": os.path.basename(resume) if resume else None,
         "resume_kimg": opts.get("resume_kimg"),
+        "classes": dataset_classes(ts.get("path")) if ts.get("use_labels") else None,
     }
 
 
@@ -212,8 +241,8 @@ def list_groups() -> list[dict]:
             if os.path.isdir(d) and os.path.exists(os.path.join(d, "training_options.json"))
         ]
         if runs:
-            groups.append({"name": entry, "count": len(runs)})
-    groups.sort(key=lambda g: (0 if g["name"] == "ohx-color" else 1, g["name"]))
+            last = max(os.path.getmtime(p) for d in runs for p in (d, os.path.join(d, "log.txt")) if os.path.exists(p))
+            groups.append({"name": entry, "count": len(runs), "mtime": last})
     return groups
 
 
@@ -404,6 +433,7 @@ VIDEO_PARAMS = {
     "walk": {
         "seeds": str, "grid": str, "path": str, "interp": str, "space": str, "sec_per_key": float,
         "loop_sec": float, "psi": float, "trunc_cutoff": int, "noise": str, "shuffle_seed": int, "gpu": str,
+        "cls": int,
     },
     "timelapse": {"tiles": str, "cols": int, "hold": int, "xfade": int, "end_hold": float},
 }
