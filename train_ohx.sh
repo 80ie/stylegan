@@ -101,10 +101,9 @@ IMG_SNAP="${IMG_SNAP:-5}"
 METRICS="${METRICS:-fid50k_full}"
 DESC="${DESC:-ohx-ffhq1024}"
 
-TB_BIN="${TB_BIN:-$ROOT_DIR/.venv/bin/tensorboard}"
-TB_HOST="${TB_HOST:-127.0.0.1}"
-TB_PORT="${TB_PORT:-6006}"
-START_TB="${START_TB:-1}"
+DASH_HOST="${DASH_HOST:-0.0.0.0}"
+DASH_PORT="${DASH_PORT:-6008}"
+START_DASH="${START_DASH:-1}"
 
 # Keep any temp artifacts off noexec /tmp.
 export TMPDIR="${TMPDIR:-$HOME/.cache/stylegan-tmp}"
@@ -120,22 +119,15 @@ for arg in "$@"; do
 	fi
 done
 
-if [[ "$START_TB" == "1" && "$IS_DRY_RUN" == "0" ]]; then
-	if ss -tlnH "sport = :$TB_PORT" 2>/dev/null | grep -q . || pgrep -f "[t]ensorboard.*--port[= ]$TB_PORT" >/dev/null 2>&1; then
-		echo "TensorBoard already running on port $TB_PORT (http://$TB_HOST:$TB_PORT)"
+# One dashboard serves every run under stylegan3/runs, so any running instance will do.
+if [[ "$START_DASH" == "1" && "$IS_DRY_RUN" == "0" ]]; then
+	if pgrep -f "[s]cripts/dashboard\.py" >/dev/null; then
+		echo "Dashboard already running"
 	else
-		if [[ -n "${TB_LOGDIR:-}" ]]; then
-			LOGDIR="$TB_LOGDIR"
-		elif [[ "$OUTDIR" == runs/* ]]; then
-			LOGDIR="$OUTDIR"
-		else
-			LOGDIR="$OUTDIR"
-		fi
-		mkdir -p "$LOGDIR"
-		TB_LOG="$TMPDIR/tensorboard-$TB_PORT.log"
-		nohup "$TB_BIN" --logdir "$LOGDIR" --host "$TB_HOST" --port "$TB_PORT" \
-			>"$TB_LOG" 2>&1 </dev/null &
-		echo "Started TensorBoard on http://$TB_HOST:$TB_PORT (logdir: $LOGDIR, log: $TB_LOG)"
+		DASH_LOG="$TMPDIR/dashboard-$DASH_PORT.log"
+		nohup "$PYTHON" "$ROOT_DIR/scripts/dashboard.py" --host "$DASH_HOST" --port "$DASH_PORT" \
+			>"$DASH_LOG" 2>&1 </dev/null &
+		echo "Started dashboard on http://$DASH_HOST:$DASH_PORT (log: $DASH_LOG)"
 	fi
 fi
 

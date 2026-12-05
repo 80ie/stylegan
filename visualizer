@@ -1,0 +1,2 @@
+#!/bin/bash
+stylegan3/.venv/bin/python stylegan3/visualizer.py

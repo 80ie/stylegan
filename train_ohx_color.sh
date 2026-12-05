@@ -20,6 +20,5 @@ export AUG_PIPE="${AUG_PIPE:-bgfnc-norot}"  # Hue/sat aug at p=0.85 collapsed th
 export ADA_TARGET="${ADA_TARGET:-0.7}"
 export SNAP="${SNAP:-10}"
 export IMG_SNAP="${IMG_SNAP:-5}"
-export TB_PORT="${TB_PORT:-6007}"
 
 exec "$ROOT_DIR/train_ohx.sh" "$@"

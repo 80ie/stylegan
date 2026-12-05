@@ -20,8 +20,7 @@ export EMA_KIMG="${EMA_KIMG:-20}"
 export AUG="${AUG:-fixed}"
 export AUG_P="${AUG_P:-0.3}"  # 0.55 held 3k pages; ~31k memorize far slower. Raise if the held-out D gap opens.
 export AUG_PIPE="${AUG_PIPE:-bgfnc-norot}"
-export SNAP="${SNAP:-10}"
+export SNAP="${SNAP:-15}"  # Snapshot + FID every 60 kimg (~2.4 h); each FID costs ~10 min.
 export IMG_SNAP="${IMG_SNAP:-5}"
-export TB_PORT="${TB_PORT:-6009}"
 
 exec "$ROOT_DIR/train_ohx.sh" "$@"
