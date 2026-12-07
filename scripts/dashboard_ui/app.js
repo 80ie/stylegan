@@ -865,9 +865,10 @@
 
     if (spec.kind === "metric") {
       for (const r of runs) {
-        const pts = (r.metrics[spec.metric] || [])
-          .filter((p) => p.kimg != null)
-          .map((p) => [p.kimg, p.value]);
+        const pts = emaSmooth(
+          (r.metrics[spec.metric] || []).filter((p) => p.kimg != null).map((p) => [p.kimg, p.value]),
+          state.smoothing,
+        );
         if (!pts.length) continue;
         series.push({
           name: r.short,
