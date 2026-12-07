@@ -3,6 +3,7 @@
 
 G's mapping gains a label embedding whose fc0 weights start at zero, so labels don't move W yet. D's projection
 head starts out giving every class the unconditional score. Training then learns what the labels mean.
+A conditional pickle gains classes instead: old classes compute the same thing, new ones start as their average.
 
   scripts/make_conditional.py models/ohx-color-stylegan2-002020.pkl models/ohx-color-stylegan2-cond4-002020.pkl --c-dim 4
 """
@@ -52,14 +53,23 @@ def convert_D(D, c_dim):
 
 
 @torch.no_grad()
+def widen(net, c_dim):
+    new = with_labels(net, c_dim)
+    e, old = new.mapping.embed, net.mapping.embed
+    w = old.weight * (old.weight_gain / e.weight_gain)  # Gain shrinks with fan-in.
+    e.weight.copy_(torch.cat([w, w.mean(1, keepdim=True).expand(-1, c_dim - net.c_dim)], 1))
+    return new
+
+
+@torch.no_grad()
 def check(G, G2, D, D2, c_dim, device):
     torch.backends.cudnn.allow_tf32 = torch.backends.cuda.matmul.allow_tf32 = False  # TF32 noise swamps the diff.
     G, G2, D, D2 = (m.to(device) for m in (G, G2, D, D2))
     z = torch.randn([2, G.z_dim], device=device)
-    c = torch.nn.functional.one_hot(torch.arange(2, device=device) % c_dim, c_dim).float()
-    none = torch.zeros([2, 0], device=device)
-    img, img2 = (g(z, cc, noise_mode='const', force_fp32=True) for g, cc in ((G, none), (G2, c)))
-    s, s2 = D(img, none, force_fp32=True), D2(img, c, force_fp32=True)
+    c2 = torch.nn.functional.one_hot(torch.arange(2, device=device) % (G.c_dim or c_dim), c_dim).float()
+    c = c2[:, :G.c_dim]  # Same classes in the old label space; empty if unconditional.
+    img, img2 = (g(z, cc, noise_mode='const', force_fp32=True) for g, cc in ((G, c), (G2, c2)))
+    s, s2 = D(img, c, force_fp32=True), D2(img, c2, force_fp32=True)
     print(f'max |dimg| {(img - img2).abs().max():.2e}, D scores {s.flatten().tolist()} vs {s2.flatten().tolist()}')
     assert torch.allclose(img, img2, atol=1e-3) and torch.allclose(s, s2, rtol=1e-3, atol=1e-3)
 
@@ -73,9 +83,10 @@ def main():
 
     with open(args.src, 'rb') as f:
         data = legacy.load_network_pkl(f)
-    assert data['G'].c_dim == 0, 'already conditional'
-    out = dict(data, G=convert_G(data['G'], args.c_dim), D=convert_D(data['D'], args.c_dim),
-               G_ema=convert_G(data['G_ema'], args.c_dim))
+    old = data['G'].c_dim
+    assert args.c_dim > old, f'already has {old} classes'
+    conv_G, conv_D = (convert_G, convert_D) if old == 0 else (widen, widen)
+    out = dict(data, G=conv_G(data['G'], args.c_dim), D=conv_D(data['D'], args.c_dim), G_ema=conv_G(data['G_ema'], args.c_dim))
     check(data['G_ema'], out['G_ema'], data['D'], out['D'], args.c_dim, 'cuda' if torch.cuda.is_available() else 'cpu')
     for k in ('G', 'D', 'G_ema'):
         out[k] = out[k].cpu()

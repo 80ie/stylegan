@@ -90,14 +90,17 @@ def parse_image_kimg(fname: str) -> int | None:
 
 
 def dataset_classes(path: str | None) -> list[str] | None:
-    """Class names from dataset.json ("classes", else 0..N-1), cached by mtime; None if unlabeled or unreadable."""
+    """Class names from a dataset.json, or one inside a dataset ("classes", else 0..N-1), cached by mtime; None if unlabeled or unreadable."""
     try:
         key = (path, os.path.getmtime(path))
     except (OSError, TypeError):
         return None
     if key not in _CLASSES_CACHE:
         try:
-            if os.path.isdir(path):
+            if path.endswith(".json"):
+                with open(path) as f:
+                    data = json.load(f)
+            elif os.path.isdir(path):
                 with open(os.path.join(path, "dataset.json")) as f:
                     data = json.load(f)
             else:
@@ -151,7 +154,7 @@ def summarize_opts(opts: dict) -> dict:
         "kimg_per_tick": opts.get("kimg_per_tick"),
         "snapshot_ticks": opts.get("network_snapshot_ticks"),
         "image_snapshot_ticks": opts.get("image_snapshot_ticks"),
-        "classes": dataset_classes(ts.get("path")) if ts.get("use_labels") else None,
+        "classes": dataset_classes(ts.get("label_file") or ts.get("path")) if ts.get("use_labels") else None,
     }
 
 

@@ -163,9 +163,11 @@ class ImageFolderDataset(Dataset):
     def __init__(self,
         path,                   # Path to directory or zip.
         resolution      = None, # Ensure specific resolution, None = highest available.
+        label_file      = None, # JSON in dataset.json format whose labels replace the dataset's own.
         **super_kwargs,         # Additional arguments for the Dataset base class.
     ):
         self._path = path
+        self._label_file = label_file
         self._zipfile = None
 
         if os.path.isdir(self._path):
@@ -229,10 +231,14 @@ class ImageFolderDataset(Dataset):
 
     def _load_raw_labels(self):
         fname = 'dataset.json'
-        if fname not in self._all_fnames:
+        if self._label_file is not None:
+            with open(self._label_file) as f:
+                labels = json.load(f)['labels']
+        elif fname not in self._all_fnames:
             return None
-        with self._open_file(fname) as f:
-            labels = json.load(f)['labels']
+        else:
+            with self._open_file(fname) as f:
+                labels = json.load(f)['labels']
         if labels is None:
             return None
         labels = dict(labels)

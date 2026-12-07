@@ -99,18 +99,20 @@ def launch_training(c, desc, outdir, dry_run):
 
 #----------------------------------------------------------------------------
 
-def init_dataset_kwargs(data, index_file=None):
+def init_dataset_kwargs(data, index_file=None, label_file=None):
     try:
         dataset_kwargs = dnnlib.EasyDict(class_name='training.dataset.ImageFolderDataset', path=data, use_labels=True, max_size=None, xflip=False)
         if index_file is not None:
             dataset_kwargs.index_file = os.path.abspath(index_file)
+        if label_file is not None:
+            dataset_kwargs.label_file = os.path.abspath(label_file)
         dataset_obj = dnnlib.util.construct_class_by_name(**dataset_kwargs) # Subclass of training.dataset.Dataset.
         dataset_kwargs.resolution = dataset_obj.resolution # Be explicit about resolution.
         dataset_kwargs.use_labels = dataset_obj.has_labels # Be explicit about labels.
         dataset_kwargs.max_size = len(dataset_obj) # Be explicit about dataset size.
         return dataset_kwargs, dataset_obj.name
     except IOError as err:
-        raise click.ClickException(f'--data/--index-file: {err}')
+        raise click.ClickException(f'--data/--index-file/--label-file: {err}')
 
 #----------------------------------------------------------------------------
 
@@ -136,6 +138,7 @@ def parse_comma_separated_list(s):
 # Optional features.
 @click.option('--cond',         help='Train conditional model', metavar='BOOL',                 type=bool, default=False, show_default=True)
 @click.option('--index-file',   help='JSON list of dataset indices to use (repeats oversample)', metavar='JSON', type=str)
+@click.option('--label-file',   help='Labels in dataset.json format, replacing the dataset\'s own', metavar='JSON', type=str)
 @click.option('--mirror',       help='Enable dataset x-flips', metavar='BOOL',                  type=bool, default=False, show_default=True)
 @click.option('--aug',          help='Augmentation mode',                                       type=click.Choice(['noaug', 'ada', 'fixed']), default='ada', show_default=True)
 @click.option('--aug-pipe',     help='Augmentation category preset',                            type=click.Choice(['bgc', 'bg', 'bgc-safe', 'bgc-norot', 'bg-norot', 'bgcfnc-norot', 'bgfnc-norot']), default='bgc', show_default=True)
@@ -203,7 +206,7 @@ def main(**kwargs):
     c.data_loader_kwargs = dnnlib.EasyDict(pin_memory=True, prefetch_factor=2)
 
     # Training set.
-    c.training_set_kwargs, dataset_name = init_dataset_kwargs(data=opts.data, index_file=opts.index_file)
+    c.training_set_kwargs, dataset_name = init_dataset_kwargs(data=opts.data, index_file=opts.index_file, label_file=opts.label_file)
     if opts.cond and not c.training_set_kwargs.use_labels:
         raise click.ClickException('--cond=True requires labels specified in dataset.json')
     c.training_set_kwargs.use_labels = opts.cond

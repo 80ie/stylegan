@@ -54,6 +54,7 @@ def setup_snapshot_image_grid(training_set, random_seed=0):
 
         # Reorder.
         label_order = sorted(label_groups.keys())
+        gh = max(gh, min(len(label_order), 32)) # A row per label.
         for label in label_order:
             rnd.shuffle(label_groups[label])
 

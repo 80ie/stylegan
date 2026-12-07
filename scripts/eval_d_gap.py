@@ -108,9 +108,9 @@ def eval_snapshot(pkl_path: str, n: int, batch: int, seed: int, device, cache: d
     held_file = heldout_path(index_file)
     use_labels = D.c_dim > 0
 
-    key = (zip_path, index_file, n, seed, use_labels)
+    key = (zip_path, index_file, ts_kwargs.get('label_file'), n, seed, use_labels)
     if key not in cache:
-        dataset = ImageFolderDataset(zip_path, use_labels=use_labels)
+        dataset = ImageFolderDataset(zip_path, use_labels=use_labels, label_file=ts_kwargs.get('label_file'))
         train_pool = sorted(set(json.load(open(index_file)))) if index_file else list(range(len(dataset)))
         train = load_split(dataset, train_pool, n, seed)
         held = load_split(dataset, json.load(open(held_file)), n, seed + 1) if held_file else None

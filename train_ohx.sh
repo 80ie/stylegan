@@ -99,6 +99,7 @@ ADA_TARGET="${ADA_TARGET:-0.75}"
 FREEZED="${FREEZED:-0}"
 COND="${COND:-0}"
 INDEX_FILE="${INDEX_FILE:-}"
+LABEL_FILE="${LABEL_FILE:-}"
 KIMG="${KIMG:-3000}"
 SNAP="${SNAP:-15}"
 IMG_SNAP="${IMG_SNAP:-5}"
@@ -150,6 +151,9 @@ if [[ -n "${BATCH_SPLIT:-}" && "$GPUS" -gt 1 ]]; then
 fi
 if [[ -n "$INDEX_FILE" ]]; then
 	EXTRA_ARGS+=(--index-file="$INDEX_FILE")
+fi
+if [[ -n "$LABEL_FILE" ]]; then
+	EXTRA_ARGS+=(--label-file="$LABEL_FILE")
 fi
 
 exec "$PYTHON" train.py \

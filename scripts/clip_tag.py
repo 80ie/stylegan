@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Score every page of a dataset zip with SigLIP 2 zero-shot prompts, e.g. to find character art worth oversampling.
-Each page is embedded whole and as 4 quadrants (art in one frame of a mixed page), cached next to the zip, so
-re-scoring with edited CLASSES is instant. Needs transformers; the comfy conda env has it:
-  ~/.conda/envs/comfy/bin/python scripts/clip_tag.py --sheets outputs/clip-tag
+"""Score every page of a dataset zip for full-page artwork (box-art ads, covers) with zero-shot SigLIP prompts.
+The score is the probability mass on ART prompts against OTHER prompts, averaged over --model; the two default
+models agree on what artwork looks like but rank it differently, so averaging is steadier than either. Embeddings
+are cached next to the zip, so re-scoring with edited prompts is instant. Needs transformers (the comfy env has it):
+  ~/.conda/envs/comfy/bin/python scripts/clip_tag.py --sheets outputs/clip-tag/artwork
 """
 import argparse
-import collections
 import io
 import json
 import os
@@ -18,16 +18,14 @@ from PIL import Image, ImageDraw
 from transformers import AutoModel, AutoTokenizer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CLASSES = {  # Describe looks, not topics: SigLIP 2 reads page text, and every page is about games.
-    'drawing': 'a hand-drawn illustration of a person',
-    'anime': 'an anime-style drawing of a character',
-    'comic': 'a comic strip with drawn characters',
-    'pixel': 'pixel art graphics',
-    'photo': 'a photograph',
-    'map': 'a map',
-    'text': 'a page of printed text',
-}
-ART = ('drawing', 'anime', 'comic')
+MODELS = ['/mnt/storage/models/clip/siglip2-giant-opt-patch16-384', '/mnt/storage/models/clip/siglip-so400m-patch14-384']
+ART = ['a full-page illustration', 'a full-page anime illustration of characters', 'a painted fantasy artwork',
+       'video game box art', 'a poster with a large painted illustration']
+OTHER = ['a comic strip with panels and speech balloons', 'a manga page with panels',
+         'a magazine page with text columns and screenshots', 'a magazine advertisement with product photos',
+         'a page of printed text', 'a screenshot of a video game', 'pixel art graphics', 'a map',
+         'a photograph of people', 'a photo of computer hardware', 'a table of contents']
+BANDS = [(0, 500), (500, 1000), (1000, 1500), (1500, 2000), (2000, 2500), (2500, 3500)]
 
 
 class Pages(torch.utils.data.Dataset):
@@ -41,10 +39,8 @@ class Pages(torch.utils.data.Dataset):
         if self.zip is None:
             self.zip = zipfile.ZipFile(self.path)  # One handle per worker.
         img = Image.open(io.BytesIO(self.zip.read(self.names[i]))).convert('RGB')
-        w, h = img.size
-        views = [img] + [img.crop((x, y, x + w // 2, y + h // 2)) for y in (0, h // 2) for x in (0, w // 2)]
-        views = [np.asarray(v.resize((self.size, self.size), Image.BILINEAR), dtype=np.float32) / 127.5 - 1 for v in views]
-        return torch.from_numpy(np.stack(views)).permute(0, 3, 1, 2)
+        img = img.resize((self.size, self.size), Image.BILINEAR)  # As SigLIP's own processor: squash, no crop.
+        return torch.from_numpy(np.asarray(img, dtype=np.float32) / 127.5 - 1).permute(2, 0, 1)
 
 
 def unit(x):
@@ -52,79 +48,77 @@ def unit(x):
     return (x / x.norm(dim=-1, keepdim=True)).float()
 
 
-def embed(args, model, names):
-    if os.path.exists(args.cache):
-        cached = np.load(args.cache)
+def embed(args, model, names, cache):
+    if os.path.exists(cache):
+        cached = np.load(cache)
         if list(cached['names']) == names:
             return cached['emb']
-        print(f'{args.cache}: page list changed, re-embedding')
+        print(f'{cache}: page list changed, re-embedding')
     size = model.config.vision_config.image_size
-    loader = torch.utils.data.DataLoader(Pages(args.zip, names, size), batch_size=16, num_workers=args.workers)
+    loader = torch.utils.data.DataLoader(Pages(args.zip, names, size), batch_size=32, num_workers=args.workers)
     out = []
     with torch.no_grad():
-        for i, views in enumerate(loader):
-            e = unit(model.get_image_features(pixel_values=views.flatten(0, 1).to(args.device, model.dtype)))
-            out.append(e.view(len(views), 5, -1).half().cpu().numpy())
+        for i, imgs in enumerate(loader):
+            out.append(unit(model.get_image_features(pixel_values=imgs.to(args.device, model.dtype))).half().cpu().numpy())
             if i % 100 == 0:
-                print(f'{i * 16}/{len(names)} pages', flush=True)
+                print(f'{i * 32}/{len(names)} pages', flush=True)
     emb = np.concatenate(out)
-    np.savez(args.cache, names=np.array(names), emb=emb)
+    np.savez(cache, names=np.array(names), emb=emb)
     return emb
 
 
-def sheet(path, zf, names, scores, cols=8, size=192):
+def art_score(args, path, names):
+    dtype = torch.float16 if args.device.startswith('cuda') else torch.float32
+    model = AutoModel.from_pretrained(path, dtype=dtype).to(args.device).eval()
+    cache = f'{os.path.splitext(args.zip)[0]}.{os.path.basename(path.rstrip("/"))}.npz'
+    emb = torch.from_numpy(embed(args, model, names, cache)).float()
+    text = AutoTokenizer.from_pretrained(path)(ART + OTHER, padding='max_length', max_length=64, return_tensors='pt')
+    with torch.no_grad():
+        t = unit(model.get_text_features(input_ids=text.input_ids.to(args.device))).cpu()
+        probs = (model.logit_scale.exp().item() * emb @ t.T).softmax(-1)
+    del model
+    torch.cuda.empty_cache()
+    return probs[:, :len(ART)].sum(-1)
+
+
+def sheet(path, zf, names, ranks, cols=8, size=192):
     img = Image.new('RGB', (cols * size, -(-len(names) // cols) * size), 'white')
-    for k, (name, s) in enumerate(zip(names, scores)):
+    for k, (name, r) in enumerate(zip(names, ranks)):
         thumb = Image.open(io.BytesIO(zf.read(name))).convert('RGB')
         thumb.thumbnail((size, size))
         x, y = k % cols * size, k // cols * size
         img.paste(thumb, (x, y))
-        ImageDraw.Draw(img).text((x + 4, y + 4), f'{s:.2f}', fill='red')
-    img.save(path)
+        ImageDraw.Draw(img).rectangle((x, y, x + 34, y + 12), fill='black')
+        ImageDraw.Draw(img).text((x + 2, y), str(r), fill='yellow')
+    img.save(path, quality=88)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--zip', default=f'{ROOT}/datasets/mags-color-1024x1024.zip')
-    ap.add_argument('--model', default='/mnt/storage/models/clip/siglip2-giant-opt-patch16-384')
-    ap.add_argument('--cache', help='Embedding cache (default: next to --zip)')
+    ap.add_argument('--model', nargs='+', default=MODELS)
     ap.add_argument('--out', default=f'{ROOT}/datasets/subsets/mags-color-clip.json')
-    ap.add_argument('--sheets', help='Directory for contact sheets of sampled pages per art-quadrant count')
+    ap.add_argument('--sheets', help='Directory for contact sheets sampled from rank bands, each page labeled by rank')
     ap.add_argument('--device', default='cuda')
     ap.add_argument('--workers', type=int, default=12)
     args = ap.parse_args()
-    args.cache = args.cache or f'{os.path.splitext(args.zip)[0]}.{os.path.basename(args.model.rstrip("/"))}.npz'
 
     zf = zipfile.ZipFile(args.zip)
     names = sorted(n for n in zf.namelist() if n.endswith('.png'))  # ImageFolderDataset order.
-    dtype = torch.float16 if args.device.startswith('cuda') else torch.float32
-    model = AutoModel.from_pretrained(args.model, dtype=dtype).to(args.device).eval()
-    emb = torch.from_numpy(embed(args, model, names)).float()
-
-    tok = AutoTokenizer.from_pretrained(args.model)
-    text = tok(list(CLASSES.values()), padding='max_length', max_length=64, return_tensors='pt')  # As SigLIP was trained.
-    with torch.no_grad():
-        t = unit(model.get_text_features(input_ids=text.input_ids.to(args.device))).cpu()
-        scale = float(model.logit_scale.exp())
-    probs = (scale * emb @ t.T).softmax(-1)  # [page, view, class]
-    art = probs[..., [list(CLASSES).index(c) for c in ART]].sum(-1)
-    quads = (art[:, 1:] >= 0.5).sum(1)  # Whole-page scores miss many full-page illustrations; quadrants don't.
-    top = [list(CLASSES)[i] for i in probs[:, 0].argmax(-1)]
-
-    pages = {n: [round(float(x), 3) for x in a] + [c] for n, a, c in zip(names, art, top)}
-    json.dump({'classes': CLASSES, 'art': ART, 'views': ['page', 'tl', 'tr', 'bl', 'br'], 'pages': pages},
-              open(args.out, 'w'), ensure_ascii=False)
-    print(f'{len(names)} pages; top class of whole page:',
-          ', '.join(f'{c} {k}' for c, k in collections.Counter(top).most_common()))
-    print('quadrants with art >= 0.5:', ', '.join(f'{q}: {int((quads == q).sum())}' for q in range(5)))
+    scores = torch.stack([art_score(args, m, names) for m in args.model], 1)
+    art = scores.mean(1)
+    pages = {n: [round(float(x), 3) for x in [a, *s]] for n, a, s in zip(names, art, scores)}
+    json.dump({'models': args.model, 'art': ART, 'other': OTHER, 'pages': pages}, open(args.out, 'w'), ensure_ascii=False)
+    print(f'{len(names)} pages; art score >=', ', '.join(f'{t}: {int((art >= t).sum())}' for t in (0.5, 0.7, 0.9)))
 
     if args.sheets:
         os.makedirs(args.sheets, exist_ok=True)
-        for q in range(1, 5):
-            idx = [i for i in range(len(names)) if quads[i] == q]
-            idx = random.Random(0).sample(idx, min(48, len(idx)))
-            sheet(f'{args.sheets}/art-quadrants-{q}.png', zf, [names[i] for i in idx], [float(art[i, 0]) for i in idx])
-        print(f'contact sheets in {args.sheets} (number on each page: whole-page art score)')
+        order = art.argsort(descending=True).tolist()
+        for lo, hi in BANDS:
+            ranks = sorted(random.Random(lo).sample(range(lo, hi), 40))
+            sheet(f'{args.sheets}/rank-{lo:04d}-{hi:04d}.jpg', zf, [names[order[r]] for r in ranks], ranks)
+        print(f'contact sheets in {args.sheets}')
+
 
 if __name__ == '__main__':
     main()
