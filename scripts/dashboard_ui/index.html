@@ -134,10 +134,7 @@
           </span>
           <span class="field">
             <span>GPU:</span>
-            <select id="evalGpuSelect">
-              <option value="1" selected>GPU 1</option>
-              <option value="0">GPU 0</option>
-            </select>
+            <select id="evalGpuSelect"></select>
           </span>
           <button id="runEvalBtn" class="btn btn-primary btn-sm">▶ Evaluate Missing Snapshots</button>
         </div>
@@ -226,7 +223,7 @@
             <select id="hueRunSelect"></select>
           </span>
           <span class="field">
-            <span>Drift snapshot vs subset:</span>
+            <span>Drift snapshot vs reals:</span>
             <select id="hueSnapSelect"></select>
           </span>
           <span id="hueStatus" class="mono" style="font-size:11.5px;color:var(--text-muted);"></span>
@@ -236,7 +233,7 @@
           <div class="card">
             <div class="card-head">
               <div class="card-title">
-                <span>Hue Mix (% of page area, white-balanced)</span>
+                <span>Hue Mix (% of page area)</span>
                 <span class="card-subtitle">click any bar to inspect drift</span>
               </div>
               <button class="btn btn-sm" data-expand="hue-stack">⤢</button>
@@ -246,7 +243,7 @@
           <div class="card">
             <div class="card-head">
               <div class="card-title">
-                <span id="hueDriftTitle">Hue Drift vs Subset (Δ percentage points)</span>
+                <span id="hueDriftTitle">Hue Drift vs Reals (Δ percentage points)</span>
               </div>
               <button class="btn btn-sm" data-expand="hue-drift">⤢</button>
             </div>
@@ -297,7 +294,7 @@
                   </select>
                 </label>
                 <label class="vid-field"><span>GPU</span>
-                  <select data-p="gpu"><option value="1" selected>GPU 1</option><option value="0">GPU 0</option></select>
+                  <select data-p="gpu"></select>
                 </label>
                 <label class="vid-check" title="Measured on the runs' reals.png"><input type="checkbox" data-p="crop_bars" checked><span>Crop black bars</span></label>
               </div>

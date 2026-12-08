@@ -302,7 +302,17 @@
           </div>`;
         })
         .join("");
+      for (const sel of [$("evalGpuSelect"), document.querySelector('[data-vform="walk"] [data-p="gpu"]')]) syncGpuSelect(sel, data.gpus || []);
     } catch (_) {}
+  }
+
+  // Lists every GPU with its free memory, starting on the emptiest.
+  function syncGpuSelect(sel, gpus) {
+    if (!sel || !gpus.length) return;
+    const free = (g) => (g.mem_total ?? 0) - (g.mem_used ?? 0);
+    const keep = sel.options.length ? sel.value : String(gpus.reduce((a, g) => (free(g) > free(a) ? g : a)).index);
+    sel.innerHTML = gpus.map((g) => `<option value="${g.index}">GPU ${g.index} · ${(free(g) / 1024).toFixed(1)}G free</option>`).join("");
+    if (gpus.some((g) => String(g.index) === keep)) sel.value = keep;
   }
 
   async function loadGroups() {
@@ -1125,7 +1135,7 @@
 
     const twrap = $("dgapTableWrap");
     if (!trows.length) {
-      twrap.innerHTML = `<div class="empty-state">No <code>eval-d-gap.jsonl</code> records yet for selected runs. Click <strong>Evaluate Missing Snapshots</strong> above to run on GPU 1.</div>`;
+      twrap.innerHTML = `<div class="empty-state">No <code>eval-d-gap.jsonl</code> records yet for selected runs. Click <strong>Evaluate Missing Snapshots</strong> above.</div>`;
       return;
     }
 
@@ -1732,10 +1742,10 @@
     const rows = data.rows;
 
     const snapSel = $("hueSnapSelect");
-    const nonSub = rows.filter((r) => r.label !== "subset");
-    snapSel.innerHTML = nonSub.map((r) => `<option value="${r.label}">${r.label}</option>`).join("");
-    if (!state.hueSnap || !nonSub.some((r) => r.label === state.hueSnap)) {
-      state.hueSnap = nonSub.length ? nonSub[nonSub.length - 1].label : null;
+    const snaps = rows.filter((r) => r.label !== "reals");
+    snapSel.innerHTML = snaps.map((r) => `<option value="${r.label}">${r.label}</option>`).join("");
+    if (!state.hueSnap || !snaps.some((r) => r.label === state.hueSnap)) {
+      state.hueSnap = snaps.length ? snaps[snaps.length - 1].label : null;
     }
     snapSel.value = state.hueSnap || "";
 
@@ -1787,7 +1797,7 @@
     stackChart.setOption(stackOpt, true);
     stackChart.off("click");
     stackChart.on("click", (params) => {
-      if (params.name && params.name !== "subset") {
+      if (params.name && params.name !== "reals") {
         state.hueSnap = params.name;
         snapSel.value = params.name;
         renderHueDrift();
@@ -1821,7 +1831,7 @@
   function renderHueDrift() {
     const data = state.hueData;
     if (!data || !data.rows) return;
-    const baseRow = data.rows.find((r) => r.label === "subset") || data.rows.find((r) => r.label === "reals");
+    const baseRow = data.rows.find((r) => r.label === "reals");
     const targetRow = data.rows.find((r) => r.label === state.hueSnap);
     if (!baseRow || !targetRow) return;
 

@@ -164,7 +164,7 @@ def main():
     ap.add_argument('paths', nargs='+', help='Run directories and/or snapshot .pkl files')
     ap.add_argument('--gpu', default='1', help='CUDA_VISIBLE_DEVICES value (default: 1)')
     ap.add_argument('--n', type=int, default=128, help='Images per split (default: 128)')
-    ap.add_argument('--batch', type=int, default=8, help='Batch size, multiple of 4 (default: 8)')
+    ap.add_argument('--batch', type=int, default=4, help='Batch size, multiple of 4 (default: 4)')
     ap.add_argument('--seed', type=int, default=0, help='Sampling seed (default: 0)')
     ap.add_argument('--force', action='store_true', help='Re-evaluate already recorded snapshots')
     args = ap.parse_args()
@@ -195,7 +195,13 @@ def main():
 
         for pkl in todo:
             t0 = time.time()
-            rec = eval_snapshot(pkl, args.n, args.batch, args.seed, device, cache)
+            try:
+                rec = eval_snapshot(pkl, args.n, args.batch, args.seed, device, cache)
+            except (torch.OutOfMemoryError, RuntimeError) as e:
+                if 'out of memory' not in str(e) and 'ALLOC_FAILED' not in str(e):
+                    raise
+                free = torch.cuda.mem_get_info()[0] / 2**30
+                sys.exit(f'[error] GPU {args.gpu} ran out of memory ({free:.1f} GB free). Is training using it? Pick another GPU.')
             existing[rec['snapshot_pkl']] = rec
             rows = sorted(existing.values(), key=lambda r: (r['kimg'], r['snapshot_pkl']))
             with open(out_path, 'w') as f:

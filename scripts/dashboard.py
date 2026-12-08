@@ -3,9 +3,9 @@
 
 Serves a dark-mode TensorBoard/W&B-style UI over stylegan3/runs/* with:
 - Interactive multi-run ECharts scalars & hyperparam diff table
-- D(train) vs D(near_unseen) vs D(fake) generalization view + GPU 1 eval runner
+- D(train) vs D(near_unseen) vs D(fake) generalization view + eval runner
 - Image gallery over cached snapshot tiles (tilecache.py) with full-res pan/zoom lightbox & A/B compare
-- White-balanced huegrid palette breakdown
+- Palette: hue mix of each snapshot grid against reals.png
 - Video tab: latent walks / training timelapses rendered by make_video.py into outputs/<group>/videos
 
 Usage:
@@ -38,7 +38,6 @@ from tilecache import OUTPUTS_ROOT, ROOT, RUNS_ROOT, content_box, grid_tiles, sa
 
 SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 UI_ROOT = os.path.join(SCRIPTS, "dashboard_ui")
-STATS_WB = os.path.join(ROOT, "datasets", "subsets", "ohx_page_stats_wb.json")
 EVAL_SCRIPT = os.path.join(SCRIPTS, "eval_d_gap.py")
 VIDEO_SCRIPT = os.path.join(SCRIPTS, "make_video.py")
 
@@ -319,47 +318,26 @@ def get_tile_bytes(meta: dict, idx: int, out_size: int) -> tuple[bytes, str]:
 
 
 def tile_hue_hist(t: np.ndarray) -> np.ndarray:
-    h, w, _ = t.shape
-    if h == 1024 and w == 1024:
-        rgb = t[:, 138:886].astype(np.float32).reshape(256, 4, 187, 4, 3).mean((1, 3)).reshape(-1, 3)
-    else:
-        step = max(1, h // 256)
-        rgb = t[::step, ::step].astype(np.float32).reshape(-1, 3)
-    luma = rgb @ np.float32([0.299, 0.587, 0.114])
-    paper = np.median(rgb[luma >= np.percentile(luma, 80)], axis=0)
-    wb = np.minimum(rgb * np.clip(paper.max() / np.maximum(paper, 1), 1, 2), 255)
-    c = wb[(wb.max(1) - wb.min(1)) > 30]
+    """Share of pixels per 30-degree hue bin, counting only saturated ones."""
+    step = max(1, max(t.shape[:2]) // 256)
+    rgb = t[::step, ::step].astype(np.float32).reshape(-1, 3)
+    c = rgb[(rgb.max(1) - rgb.min(1)) > 30]
     ang = np.arctan2(0.8660254 * (c[:, 1] - c[:, 2]), c[:, 0] - 0.5 * (c[:, 1] + c[:, 2]))
     return np.histogram(ang, bins=12, range=(-np.pi, np.pi))[0] / rgb.shape[0]
 
 
-def grid_hue_cached(group: str, run: str, fname: str) -> list[float]:
+def grid_hue_cached(group: str, run: str, fname: str, box: list[int]) -> list[float]:
+    """Mean hue histogram of a grid's tiles, cropped to box."""
     meta = grid_tiles(group, run, fname)
-    key = ("grid", meta["dir"], meta["src_mtime"])
+    key = (meta["dir"], meta["src_mtime"], tuple(box))
     with _HUE_LOCK:
         if key in _HUE_CACHE:
             return _HUE_CACHE[key]
     hists = []
     for i in range(meta["count"]):
         with Image.open(tile_path(meta, i)) as im:
-            hists.append(tile_hue_hist(np.asarray(im.convert("RGB"))))
+            hists.append(tile_hue_hist(np.asarray(im.convert("RGB").crop(box))))
     out = [round(float(v) * 100.0, 3) for v in np.mean(hists, axis=0)]
-    with _HUE_LOCK:
-        _HUE_CACHE[key] = out
-    return out
-
-
-def subset_hue_cached(index_file: str | None) -> list[float] | None:
-    if not index_file or not os.path.exists(index_file) or not os.path.exists(STATS_WB):
-        return None
-    key = ("subset", index_file, os.path.getmtime(index_file))
-    with _HUE_LOCK:
-        if key in _HUE_CACHE:
-            return _HUE_CACHE[key]
-    stats = json.load(open(STATS_WB))["rows"]
-    idxs = json.load(open(index_file))
-    vals = np.array([stats[i][8:20] for i in idxs]).mean(0)
-    out = [round(float(v) * 100.0, 3) for v in vals]
     with _HUE_LOCK:
         _HUE_CACHE[key] = out
     return out
@@ -668,19 +646,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 rdir = safe_join(RUNS_ROOT, group, run)
                 if not rdir or not os.path.isdir(rdir):
                     return self.send_json({"error": "run not found"}, HTTPStatus.NOT_FOUND)
-                opts_p = os.path.join(rdir, "training_options.json")
-                opts = json.load(open(opts_p)) if os.path.exists(opts_p) else {}
-                ts = opts.get("training_set_kwargs") or {}
                 rows = []
-                sub = subset_hue_cached(ts.get("index_file"))
-                if sub is not None:
-                    rows.append({"label": "subset", "bins": sub, "total": round(sum(sub), 2)})
-                if os.path.exists(os.path.join(rdir, "reals.png")):
-                    bins = grid_hue_cached(group, run, "reals.png")
-                    rows.append({"label": "reals", "bins": bins, "total": round(sum(bins), 2)})
+                if not os.path.exists(os.path.join(rdir, "reals.png")):
+                    return self.send_json({"error": "run has no reals.png"}, HTTPStatus.NOT_FOUND)
+                # The reals' page area, since fakes leave faint noise in the letterbox bars.
+                box = content_box(grid_tiles(group, run, "reals.png"))
+                bins = grid_hue_cached(group, run, "reals.png", box)
+                rows.append({"label": "reals", "bins": bins, "total": round(sum(bins), 2)})
                 for fp in sorted(glob.glob(os.path.join(rdir, "fakes0*.png"))):
                     bn = os.path.basename(fp)
-                    bins = grid_hue_cached(group, run, bn)
+                    bins = grid_hue_cached(group, run, bn, box)
                     rows.append({"label": bn[5:11], "file": bn, "bins": bins, "total": round(sum(bins), 2)})
                 return self.send_json({"names": HUE_NAMES, "rows": rows})
 
