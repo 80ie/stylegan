@@ -93,6 +93,14 @@ def save_image_grid(img, fname, drange, grid_size):
 
 #----------------------------------------------------------------------------
 
+@torch.no_grad()
+def step_with_cond_lr(opt, G, multiplier):
+    # Scale the Adam delta after moment normalization, leaving the Z columns untouched.
+    wc = G.mapping.fc0.weight[:, G.z_dim:]
+    before = wc.clone()
+    opt.step()
+    torch.lerp(before, wc, multiplier, out=wc)
+
 def training_loop(
     run_dir                 = '.',      # Output directory.
     training_set_kwargs     = {},       # Options for training set.
@@ -127,6 +135,7 @@ def training_loop(
     cudnn_benchmark         = True,     # Enable torch.backends.cudnn.benchmark?
     abort_fn                = None,     # Callback function for determining whether to abort training. Must return consistent results across ranks.
     progress_fn             = None,     # Callback function for updating training progress. Called for all ranks.
+    g_cond_lr_mul           = 1,
 ):
     # Initialize.
     start_time = time.time()
@@ -302,7 +311,10 @@ def training_loop(
                     grads = flat.split([param.numel() for param in params])
                     for param, grad in zip(params, grads):
                         param.grad = grad.reshape(param.shape)
-                phase.opt.step()
+                if phase.module is G and g_cond_lr_mul != 1:
+                    step_with_cond_lr(phase.opt, G, g_cond_lr_mul)
+                else:
+                    phase.opt.step()
 
             # Phase done.
             if phase.end_event is not None:

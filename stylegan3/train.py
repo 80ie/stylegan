@@ -154,6 +154,7 @@ def parse_comma_separated_list(s):
 @click.option('--cbase',        help='Capacity multiplier', metavar='INT',                      type=click.IntRange(min=1), default=32768, show_default=True)
 @click.option('--cmax',         help='Max. feature maps', metavar='INT',                        type=click.IntRange(min=1), default=512, show_default=True)
 @click.option('--glr',          help='G learning rate  [default: varies]', metavar='FLOAT',     type=click.FloatRange(min=0))
+@click.option('--g-cond-lr-mul', help='Multiply Adam updates to G fc0 label columns (conditional StyleGAN2)', type=float, default=1.0, show_default=True)
 @click.option('--dlr',          help='D learning rate', metavar='FLOAT',                        type=click.FloatRange(min=0), default=0.002, show_default=True)
 @click.option('--ema-kimg',     help='EMA half-life in kimg  [default: varies]', metavar='FLOAT', type=click.FloatRange(min=0))
 @click.option('--map-depth',    help='Mapping network depth  [default: varies]', metavar='INT', type=click.IntRange(min=1))
@@ -225,6 +226,11 @@ def main(**kwargs):
     c.D_kwargs.epilogue_kwargs.mbstd_group_size = opts.mbstd_group
     c.D_kwargs.block_kwargs.fp16_channels_last = True # Skips cuDNN's NCHW<->NHWC conversions around every FP16 conv.
     c.loss_kwargs.r1_gamma = opts.gamma
+    if not 0 < opts.g_cond_lr_mul < float('inf'):
+        raise click.ClickException('--g-cond-lr-mul must be finite and positive')
+    if opts.g_cond_lr_mul != 1 and (opts.cfg != 'stylegan2' or not opts.cond):
+        raise click.ClickException('--g-cond-lr-mul requires --cfg=stylegan2 and --cond=1')
+    c.g_cond_lr_mul = opts.g_cond_lr_mul
     c.G_opt_kwargs.lr = (0.002 if opts.cfg == 'stylegan2' else 0.0025) if opts.glr is None else opts.glr
     c.D_opt_kwargs.lr = opts.dlr
     c.metrics = opts.metrics
