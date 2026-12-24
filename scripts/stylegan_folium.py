@@ -1085,7 +1085,7 @@ def folium_wiki_page(
         f'buffer-c="{page}/Buffer C.frag" c-size="{cw}x{ch}" c-passes="{c_passes}" '
         f'c-channel0="C" c-channel1="B" c-channel2="{weights_filename}" '
         f'channel0="C" uniforms="{uniforms}" fps="60" settle="1" '
-        'width="512" height="512" frame grab caption="Click and drag to walk the latent space" />'
+        'width="512" height="512" frame grab no-invert caption="Click and drag to walk the latent space" />'
     )
     controls = "\n".join([
         '<div class="ext-shader-controls" style="width: 512px;">',

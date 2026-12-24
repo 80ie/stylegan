@@ -8,13 +8,27 @@
     "#e53935", "#fb8c00", "#fdd835", "#9ccc65", "#43a047", "#26a69a",
   ];
 
-  const DEFAULT_CHARTS = [
-    { id: "fid", title: "FID (fid50k_full)", kind: "metric", metric: "fid50k_full", subtitle: "lower is better" },
-    { id: "aug", title: "Augment p", kind: "series", keys: [{ key: "Progress/augment", label: "p", dash: "solid" }] },
+  const FID_CHART = {
+    id: "fid",
+    title: "FID (fid50k_full)",
+    kind: "metric",
+    metric: "fid50k_full",
+    subtitle: "lower is better",
+    hero: true,
+  };
+
+  const DIAG_CHARTS = [
+    {
+      id: "aug",
+      title: "Augment p",
+      subtitle: "augmentation probability (0–0.85)",
+      kind: "series",
+      keys: [{ key: "Progress/augment", label: "p", dash: "solid" }],
+    },
     {
       id: "scores",
       title: "D Scores",
-      subtitle: "real (solid) · fake (dashed)",
+      subtitle: "real (solid) · fake (dashed) — steady symmetry around 0 is healthy",
       kind: "series",
       zeroLine: true,
       keys: [
@@ -25,7 +39,7 @@
     {
       id: "signs",
       title: "D Signs",
-      subtitle: "real (solid) · fake (dashed)",
+      subtitle: "real (solid) · fake (dashed) — near ±1 means D separates easily; watch D-gap",
       kind: "series",
       refLines: [0.7, -0.7],
       keys: [
@@ -36,7 +50,7 @@
     {
       id: "losses",
       title: "Losses (D / G)",
-      subtitle: "D (solid) · G (dashed)",
+      subtitle: "D (solid) · G (dashed) — steady bands beat drifting trends",
       kind: "series",
       keys: [
         { key: "Loss/D/loss", label: "D", dash: "solid" },
@@ -46,7 +60,7 @@
     {
       id: "reg",
       title: "R1 Penalty & D Reg",
-      subtitle: "r1_penalty (solid) · D/reg (dashed)",
+      subtitle: "r1_penalty (solid) · D/reg (dashed) — gradient penalty keeping D smooth",
       kind: "series",
       keys: [
         { key: "Loss/r1_penalty", label: "r1", dash: "solid" },
@@ -56,16 +70,32 @@
     {
       id: "pl",
       title: "Path Length Penalty",
+      subtitle: "lower = smoother W space (brief spike on resume is normal)",
       kind: "series",
       keys: [{ key: "Loss/pl_penalty", label: "pl", dash: "solid" }],
     },
     {
       id: "speed",
       title: "Training Speed (sec / kimg)",
+      subtitle: "lower is faster · spikes show throttling or eval overhead",
       kind: "series",
       keys: [{ key: "Timing/sec_per_kimg", label: "sec/kimg", dash: "solid" }],
     },
   ];
+
+  const loadPref = (k, fallback) => {
+    try {
+      const v = localStorage.getItem(k);
+      return v == null ? fallback : v;
+    } catch (_) {
+      return fallback;
+    }
+  };
+  const savePref = (k, v) => {
+    try {
+      localStorage.setItem(k, String(v));
+    } catch (_) {}
+  };
 
   const state = {
     groups: [],
@@ -79,7 +109,9 @@
     clipOutliers: true,
     logScale: new Set(),
     customCharts: [],
-    compareVisible: true,
+    compareVisible: loadPref("sg_compare_visible", "1") !== "0",
+    diagVisible: loadPref("sg_diag_visible", "1") !== "0",
+    fidHeight: ["m", "l", "xl"].includes(loadPref("sg_fid_height", "l")) ? loadPref("sg_fid_height", "l") : "l",
     glanceRun: "", // "" = auto
     disk: null,
     trainAlive: null, // a train.py is writing to this group; null = unknown
@@ -119,6 +151,7 @@
 
   const charts = new Map(); // id -> echarts instance
   const chartOptionsCache = new Map(); // id -> last option for expand modal
+  const chartZooms = new Map(); // id -> { x: [start, end], y: [start, end] }
   let modalChart = null;
 
   const $ = (id) => document.getElementById(id);
@@ -183,9 +216,9 @@
   // Legend sits above the plot so it never collides with the x-axis name.
   const LEGEND = {
     type: "scroll",
-    top: 4,
-    left: 10,
-    right: 10,
+    top: 6,
+    left: 12,
+    right: 12,
     itemWidth: 14,
     itemHeight: 8,
     textStyle: { color: "#bdae93", fontSize: 11, fontFamily: "ui-monospace, monospace" },
@@ -195,24 +228,108 @@
   };
 
   const TIP_STYLE = {
-    backgroundColor: "rgba(40, 40, 40, 0.96)",
-    borderColor: "#665c54",
+    backgroundColor: "rgba(29, 32, 33, 0.96)",
+    borderColor: "#504945",
     borderWidth: 1,
+    extraCssText: "box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45); border-radius: 6px;",
     textStyle: { color: "#ebdbb2", fontSize: 11.5, fontFamily: "ui-monospace, monospace" },
   };
 
-  const fmtTipValue = (v) => (typeof v === "number" ? (Math.abs(v) >= 100 ? v.toFixed(1) : v.toFixed(4)) : v);
+  const fmtTipValue = (v, digits = null) => {
+    if (typeof v !== "number") return v;
+    if (digits != null) return v.toFixed(digits);
+    if (Math.abs(v) >= 100) return v.toFixed(1);
+    if (Math.abs(v) >= 10) return v.toFixed(2);
+    return v.toFixed(4);
+  };
 
-  function baseChartOption({ xName, yLog = false, series = [], extra = {} }) {
+  function isChartZoomed(id) {
+    const z = chartZooms.get(id);
+    if (!z) return false;
+    return z.x[0] > 0.2 || z.x[1] < 99.8 || z.y[0] > 0.2 || z.y[1] < 99.8;
+  }
+
+  function syncResetButton(id) {
+    const btn = document.querySelector(`[data-reset-zoom="${id}"]`);
+    if (btn) btn.disabled = !isChartZoomed(id);
+  }
+
+  function resetChartZoom(id) {
+    chartZooms.delete(id);
+    const inst = charts.get(id);
+    if (inst) {
+      inst.dispatchAction({ type: "dataZoom", dataZoomIndex: 0, start: 0, end: 100 });
+      inst.dispatchAction({ type: "dataZoom", dataZoomIndex: 1, start: 0, end: 100 });
+    }
+    syncResetButton(id);
+  }
+
+  function sliderZoomOptions(id, { hero = false } = {}) {
+    const z = chartZooms.get(id) || { x: [0, 100], y: [0, 100] };
+    const common = {
+      type: "slider",
+      filterMode: "none",
+      brushSelect: false,
+      showDetail: false,
+      borderColor: "#3c3836",
+      backgroundColor: "rgba(29, 32, 33, 0.72)",
+      fillerColor: "rgba(131, 165, 152, 0.20)",
+      handleSize: "100%",
+      handleStyle: { color: "#83a598", borderColor: "#1d2021", borderWidth: 1 },
+      moveHandleSize: 4,
+      moveHandleStyle: { color: "#665c54" },
+      emphasis: {
+        handleStyle: { color: "#ebdbb2", borderColor: "#83a598" },
+        moveHandleStyle: { color: "#83a598" },
+      },
+    };
+    return [
+      {
+        ...common,
+        xAxisIndex: 0,
+        bottom: 8,
+        left: 56,
+        right: 38,
+        height: hero ? 18 : 14,
+        start: z.x[0],
+        end: z.x[1],
+        showDataShadow: hero ? "auto" : false,
+        dataBackground: {
+          lineStyle: { color: "#665c54", width: 1 },
+          areaStyle: { color: "rgba(131, 165, 152, 0.08)" },
+        },
+        selectedDataBackground: {
+          lineStyle: { color: "#83a598", width: 1 },
+          areaStyle: { color: "rgba(131, 165, 152, 0.16)" },
+        },
+      },
+      {
+        ...common,
+        yAxisIndex: 0,
+        right: 8,
+        top: 38,
+        bottom: hero ? 64 : 58,
+        width: hero ? 16 : 14,
+        start: z.y[0],
+        end: z.y[1],
+        showDataShadow: false,
+      },
+    ];
+  }
+
+  function baseChartOption({ id = null, xName, yLog = false, series = [], hero = false, yDigits = null, extra = {} }) {
     // Series of one run share a name (one legend entry per run); `tip` tells them apart in the tooltip.
     const tipFormatter = (params) => {
-      const ps = Array.isArray(params) ? params : [params];
+      const rawPs = Array.isArray(params) ? params : [params];
+      const ps = rawPs.filter((p) => !(series[p.seriesIndex] && series[p.seriesIndex].raw));
       if (!ps.length) return "";
-      const head = `${xName ? `${xName} ` : ""}${fmtTipValue(ps[0].axisValue)}`;
+      const xv = ps[0].axisValue;
+      const headX = typeof xv === "number" ? (xName === "kimg" || xName === "tick" ? Math.round(xv) : fmtTipValue(xv)) : xv;
+      const head = `${xName ? `${xName} ` : ""}${headX}`;
       const rows = ps.map((p) => {
         const label = (series[p.seriesIndex] && series[p.seriesIndex].tip) || p.seriesName;
         const v = Array.isArray(p.value) ? p.value[1] : p.value;
-        return `<div class="tip-row">${p.marker}<span>${label}</span><b>${fmtTipValue(v)}</b></div>`;
+        return `<div class="tip-row">${p.marker}<span>${label}</span><b>${fmtTipValue(v, yDigits)}</b></div>`;
       });
       return `<div class="tip-head">${head}</div>${rows.join("")}`;
     };
@@ -222,38 +339,44 @@
       tooltip: {
         trigger: "axis",
         ...TIP_STYLE,
-        axisPointer: { type: "cross", lineStyle: { color: "#7c6f64", width: 1 } },
+        axisPointer: {
+          type: "cross",
+          lineStyle: { color: "rgba(235, 219, 178, 0.28)", width: 1, type: "dashed" },
+          crossStyle: { color: "rgba(235, 219, 178, 0.22)", width: 1 },
+          label: { backgroundColor: "#3c3836", color: "#ebdbb2", fontFamily: "ui-monospace, monospace", fontSize: 10.5 },
+        },
         formatter: tipFormatter,
       },
       legend: LEGEND,
-      grid: { left: 52, right: 16, top: 34, bottom: 40 },
+      grid: { left: 56, right: 38, top: 38, bottom: hero ? 64 : 58 },
       xAxis: {
         type: "value",
         name: xName || "",
         nameLocation: "middle",
-        nameGap: 24,
-        nameTextStyle: { color: "#b0a28e", fontSize: 10.5 },
+        nameGap: 20,
+        nameTextStyle: { color: "#a89984", fontSize: 10.5 },
         scale: true,
         axisLine: { lineStyle: { color: "#504945" } },
+        axisTick: { lineStyle: { color: "#504945" } },
         axisLabel: { color: "#a89984", fontSize: 10.5, fontFamily: "ui-monospace, monospace" },
-        splitLine: { lineStyle: { color: "#3c3836" } },
+        splitLine: { show: true, lineStyle: { color: "rgba(235, 219, 178, 0.05)", type: "dashed" } },
       },
       yAxis: {
         type: yLog ? "log" : "value",
         scale: true,
         axisLine: { show: false },
+        axisTick: { show: false },
         axisLabel: { color: "#a89984", fontSize: 10.5, fontFamily: "ui-monospace, monospace" },
-        splitLine: { lineStyle: { color: "#3c3836" } },
+        splitLine: { lineStyle: { color: "rgba(235, 219, 178, 0.07)", type: "dashed" } },
       },
-      dataZoom: [
-        { type: "inside", xAxisIndex: 0, filterMode: "none" },
-      ],
+      // Horizontal + vertical scale sliders only (no inside wheel zoom, so page scrolling never gets hijacked).
+      dataZoom: sliderZoomOptions(id, { hero }),
       series,
       ...extra,
     };
   }
 
-  function ensureChart(id, el) {
+  function ensureChart(id, el, { trackZoom = false } = {}) {
     let inst = charts.get(id);
     if (inst && inst.getDom() !== el) {
       inst.dispose();
@@ -261,6 +384,19 @@
     }
     if (!inst) {
       inst = echarts.init(el, null, { renderer: "canvas" });
+      if (trackZoom) {
+        inst.on("datazoom", () => {
+          const opt = inst.getOption();
+          const dz = opt && opt.dataZoom;
+          if (dz && dz.length >= 2) {
+            chartZooms.set(id, {
+              x: [dz[0].start ?? 0, dz[0].end ?? 100],
+              y: [dz[1].start ?? 0, dz[1].end ?? 100],
+            });
+            syncResetButton(id);
+          }
+        });
+      }
       charts.set(id, inst);
     }
     return inst;
@@ -334,6 +470,7 @@
       vid.snaps = null;
       vid.tlRuns = null;
       state.glanceRun = "";
+      chartZooms.clear();
     }
     state.group = group;
     const data = await apiJson(`/api/group/${encodeURIComponent(group)}`);
@@ -362,7 +499,36 @@
   }
 
   // --- Sidebar ---
+  function fmtLr(v) {
+    if (v == null || !Number.isFinite(v)) return null;
+    if (v >= 0.01) return String(v);
+    return v.toExponential().replace(/\.?0+e/, "e").replace("e-0", "e-");
+  }
+
+  function fmtRunDur(sec) {
+    if (sec == null || !Number.isFinite(sec)) return "—";
+    if (sec < 60) return `${Math.round(sec)}s`;
+    const m = Math.round(sec / 60);
+    if (m < 60) return `${m}m`;
+    const h = Math.floor(m / 60);
+    if (h < 24) return `${h}h ${String(m % 60).padStart(2, "0")}m`;
+    return `${Math.floor(h / 24)}d ${h % 24}h`;
+  }
+
+  function runDurationSec(r) {
+    const ts = finite(r.series["Timing/total_sec"]);
+    if (!ts.length) return null;
+    const live = !isStale(r) && (r === lastOf(state.runs) ? state.trainAlive !== false : false);
+    return ts[ts.length - 1] + (live ? r.age_sec || 0 : 0);
+  }
+
+  function updateRunCountBadge() {
+    const el = $("runCountBadge");
+    if (el) el.textContent = `${state.selected.size}/${state.runs.length}`;
+  }
+
   function renderSidebar() {
+    updateRunCountBadge();
     const list = $("runList");
     const q = state.runFilter.trim().toLowerCase();
     const runsToShow = [...state.runs].reverse().filter((r) => {
@@ -372,26 +538,41 @@
       return hay.includes(q);
     });
 
+    // Identify the best FID across all runs in the group for a subtle badge accent.
+    const groupBestFid = state.runs.reduce((best, r) => {
+      for (const p of r.metrics.fid50k_full || []) if (p.value < best) best = p.value;
+      return best;
+    }, Infinity);
+
     list.innerHTML = runsToShow
       .map((r) => {
         const checked = state.selected.has(r.name);
         const col = runColor(r.name);
-        const kimgs = r.series["Progress/kimg"] || [];
+        const kimgs = finite(r.series["Progress/kimg"]);
         const lastK = kimgs.length ? Math.round(kimgs[kimgs.length - 1]) : 0;
+        const startK = r.opts.resume_kimg || 0;
+        const deltaK = kimgs.length && startK > 0 && lastK > startK ? lastK - startK : null;
         const fids = r.metrics.fid50k_full || [];
         const lastFid = fids.length ? fids[fids.length - 1].value : null;
         const bestFid = fids.length ? Math.min(...fids.map((x) => x.value)) : null;
-        const isLive = !isStale(r);
+        const hasBest = bestFid != null && Math.abs(bestFid - groupBestFid) < 1e-6;
+        const isLive = !isStale(r) && (r === lastOf(state.runs) ? state.trainAlive !== false : false);
+        const durSec = runDurationSec(r);
+        const durTxt = fmtRunDur(durSec);
+        const durTip = durSec != null
+          ? `Run duration: ${fmtDur(durSec)}${r.age_sec != null ? ` · updated ${fmtAge(r.age_sec)} ago` : ""}`
+          : (r.age_sec != null ? `Updated ${fmtAge(r.age_sec)} ago` : "No ticks logged");
         const o = r.opts;
         const augStr = o.aug_mode === "ada" ? `ada ${o.ada_target}` : o.aug_mode === "fixed" ? `p=${o.augment_p}` : "noaug";
         const pills = [
           o.gamma != null ? `γ${o.gamma}` : null,
           o.freezed ? `fz${o.freezed}` : null,
           augStr,
-          o.glr ? `lr ${o.glr}` : null,
+          o.glr ? fmtLr(o.glr) : null,
           o.gpus ? `${o.gpus}g` : null,
           o.subset && o.subset.includes("dedup") ? "dedup" : null,
         ].filter(Boolean);
+        const fidStr = lastFid == null ? null : lastFid.toFixed(lastFid < 20 ? 2 : 1);
 
         return `<div class="run-item ${checked ? "" : "unchecked"}" data-run="${r.name}" style="--run-color:${col}">
           <div class="run-item-top">
@@ -399,13 +580,15 @@
             <span class="run-id">${r.short}</span>
             ${isLive ? `<span class="live-dot" title="Active (${fmtAge(r.age_sec)} ago)"></span>` : ""}
             <div class="run-metrics-mini">
-              <span class="kimg-badge">${lastK}k</span>
-              ${lastFid != null ? `<span class="fid-badge" title="Latest FID (best ${bestFid.toFixed(2)})">${lastFid.toFixed(1)}</span>` : ""}
+              ${fidStr != null ? `<span class="fid-badge ${hasBest ? "best" : ""}" title="Latest FID ${lastFid.toFixed(2)} · best ${bestFid.toFixed(2)}">${fidStr}</span>` : ""}
             </div>
+          </div>
+          <div class="run-meta">
+            <span class="run-meta-kimg" title="${deltaK != null ? `Resumed @ ${startK}k → ${lastK}k (+${deltaK}k trained)` : `${lastK} kimg`}">${lastK}k${deltaK != null ? `<span class="run-meta-delta">+${deltaK}k</span>` : ""}</span>
+            <span class="run-meta-dur" title="${durTip}">${durTxt}</span>
           </div>
           <div class="run-pills">
             ${pills.map((p) => `<span class="pill">${p}</span>`).join("")}
-            <span class="pill" style="margin-left:auto;color:var(--text-muted);">${fmtAge(r.age_sec)}</span>
           </div>
         </div>`;
       })
@@ -422,6 +605,7 @@
         if (cb.checked) state.selected.add(name);
         else state.selected.delete(name);
         el.classList.toggle("unchecked", !cb.checked);
+        updateRunCountBadge();
         renderAll();
       });
       el.addEventListener("mouseenter", () => highlightRun(name, true));
@@ -445,7 +629,21 @@
 
 
   // --- At-a-glance tiles (current run) ---
-  const HEALTH = { windowKimg: 200, minEvals: 4, improvePct: -1, regressRatio: 1.05, gapWindowKimg: 400, gapRisePer100: 0.1 };
+  const HEALTH = {
+    windowKimg: 600,
+    recentKimg: 300,
+    staleBestKimg: 240,
+    hardStaleKimg: 360,
+    minEvals: 4,
+    improvePct: -0.35,
+    acuteRatio: 1.15,
+    twoEvalRatio: 1.10,
+    medWindow: 3,
+    medRegressRatio: 1.05,
+    medRegressSlope: 0.2,
+    gapWindowKimg: 400,
+    gapRisePer100: 0.1,
+  };
   // A resume that changes one of these restarts the FID trend window.
   const TREND_KEYS = ["gamma", "glr", "dlr", "aug_mode", "augment_p", "ada_target", "freezed", "subset"];
   const STATUS_ICON = { green: "✓", amber: "≈", red: "✕", grey: "■", neutral: "…" };
@@ -518,28 +716,84 @@
     return median(slopes);
   }
 
+  function rollingBestMedian(fids, k) {
+    let bestV = Infinity;
+    let bestK = 0;
+    let bestIdx = 0;
+    for (let i = k - 1; i < fids.length; i++) {
+      const m = median(fids.slice(i - k + 1, i + 1).map((p) => p.value));
+      if (m < bestV) {
+        bestV = m;
+        bestK = fids[i].kimg;
+        bestIdx = i;
+      }
+    }
+    return { value: bestV, kimg: bestK, since: fids.length - 1 - bestIdx };
+  }
+
   function fidTrend(fids, start) {
     if (!fids.length) return { level: "neutral", label: "Warming up", reason: "no FID evals yet" };
-    const latest = lastOf(fids);
+    const scopedAll = start ? fids.filter((p) => p.kimg >= start.kimg) : fids;
+    const scoped = scopedAll.length ? scopedAll : fids;
+    const latest = lastOf(scoped);
     const best = fids.reduce((a, b) => (b.value < a.value ? b : a));
     const sinceBest = fids.length - 1 - fids.indexOf(best);
     const bestTxt = `best ${best.value.toFixed(2)} @ ${best.kimg}`;
-    if (latest.value >= best.value * HEALTH.regressRatio && sinceBest >= 2) {
+
+    let win = scoped.filter((p) => p.kimg >= latest.kimg - HEALTH.windowKimg);
+    if (win.length < HEALTH.minEvals && scoped.length >= HEALTH.minEvals) win = scoped.slice(-HEALTH.minEvals);
+    const medV = median(win.map((p) => p.value));
+    const rate = win.length >= 2 && medV ? ((theilSen(win) * 100) / medV) * 100 : 0;
+
+    // Acute blowup: single large jump (>= +15%) or 2 consecutive evals >= +10% above best.
+    if (sinceBest >= 1 && latest.value >= best.value * HEALTH.acuteRatio) {
       const pct = ((latest.value / best.value - 1) * 100).toFixed(1);
-      return {
-        level: "red",
-        label: "Regressing",
-        reason: `FID ${latest.value.toFixed(2)}, +${pct}% vs ${bestTxt} (${latest.kimg - best.kimg} kimg ago)`,
-      };
+      return { level: "red", label: "Regressing", reason: `FID ${latest.value.toFixed(2)}, +${pct}% vs ${bestTxt}` };
     }
-    const win = fids.filter((p) => p.kimg >= latest.kimg - HEALTH.windowKimg && (!start || p.kimg >= start.kimg));
+    if (fids.length >= 3 && sinceBest >= 2 && fids.slice(-2).every((p) => p.value >= best.value * HEALTH.twoEvalRatio)) {
+      const pct = ((latest.value / best.value - 1) * 100).toFixed(1);
+      return { level: "red", label: "Regressing", reason: `FID ${latest.value.toFixed(2)}, +${pct}% for 2 evals vs ${bestTxt}` };
+    }
+
+    // Sustained regression: 3-eval median >= +5% above best 3-eval median for >= 3 evals while the window slope is rising.
+    if (scoped.length >= HEALTH.medWindow + 2) {
+      const bm = rollingBestMedian(scoped, HEALTH.medWindow);
+      const recMed = median(scoped.slice(-HEALTH.medWindow).map((p) => p.value));
+      if (bm.since >= HEALTH.medWindow && recMed >= bm.value * HEALTH.medRegressRatio && rate > HEALTH.medRegressSlope) {
+        const pct = ((recMed / bm.value - 1) * 100).toFixed(1);
+        return {
+          level: "red",
+          label: "Regressing",
+          reason: `3-eval median ${recMed.toFixed(2)} (+${pct}% vs ${bm.value.toFixed(2)} @ ${bm.kimg}) · ${bestTxt}`,
+        };
+      }
+    }
+
     if (win.length < HEALTH.minEvals) {
       const why = start && win.length < fids.length ? ` since ${start.keys.join(", ")} changed @ ${start.kimg}` : "";
       return { level: "neutral", label: "Warming up", reason: `${win.length}/${HEALTH.minEvals} FID evals${why} · ${bestTxt}` };
     }
-    const rate = ((theilSen(win) * 100) / latest.value) * 100;
-    const reason = `FID ${rate > 0 ? "+" : "−"}${Math.abs(rate).toFixed(1)}% / 100 kimg over last ${latest.kimg - win[0].kimg} kimg · ${bestTxt}`;
-    return rate <= HEALTH.improvePct ? { level: "green", label: "Improving", reason } : { level: "amber", label: "Plateau", reason };
+
+    // Guard against an old drop masking a recent flatline.
+    const recent = scoped.filter((p) => p.kimg >= latest.kimg - HEALTH.recentKimg);
+    const recMedV = median(recent.map((p) => p.value));
+    const recRate = recent.length >= HEALTH.minEvals && recMedV ? ((theilSen(recent) * 100) / recMedV) * 100 : rate;
+    const sinceBestK = latest.kimg - best.kimg;
+    const hardStale = sinceBestK >= HEALTH.hardStaleKimg;
+    const flatRecent = sinceBestK >= HEALTH.staleBestKimg && recent.length >= HEALTH.minEvals && recRate > -0.2;
+    const staleBest = hardStale || flatRecent;
+
+    if (rate <= HEALTH.improvePct && !staleBest) {
+      const reason = `FID ${rate > 0 ? "+" : "−"}${Math.abs(rate).toFixed(1)}% / 100 kimg over last ${latest.kimg - win[0].kimg} kimg · ${bestTxt}`;
+      return { level: "green", label: "Improving", reason };
+    }
+    if (hardStale && rate <= HEALTH.improvePct) {
+      return { level: "amber", label: "Plateau", reason: `no new best for ${sinceBestK} kimg · ${bestTxt}` };
+    }
+    const dispRate = flatRecent ? recRate : rate;
+    const dispSpan = flatRecent ? latest.kimg - recent[0].kimg : latest.kimg - win[0].kimg;
+    const reason = `FID ${dispRate > 0 ? "+" : "−"}${Math.abs(dispRate).toFixed(1)}% / 100 kimg over last ${dispSpan} kimg · ${bestTxt}`;
+    return { level: "amber", label: "Plateau", reason };
   }
 
   function classifyHealth(run, trend, alive) {
@@ -775,6 +1029,7 @@
   // --- Tab 1: Scalars ---
   function renderCompareTable() {
     const wrap = $("compareTableWrap");
+    $("toggleCompareBtn").textContent = state.compareVisible ? "Hide" : "Show";
     wrap.style.display = state.compareVisible ? "block" : "none";
     const runs = selectedRuns();
     if (!runs.length) {
@@ -784,19 +1039,19 @@
 
     const cols = [
       { key: "short", label: "Run" },
-      { key: "kimg", label: "kimg" },
-      { key: "lastFid", label: "Last FID" },
-      { key: "bestFid", label: "Best FID" },
+      { key: "kimg", label: "kimg", num: true },
+      { key: "lastFid", label: "Last FID", num: true },
+      { key: "bestFid", label: "Best FID", num: true },
       { key: "augCfg", label: "Aug", diffable: true },
-      { key: "curP", label: "Cur p" },
-      { key: "gamma", label: "γ", diffable: true },
-      { key: "freezed", label: "Freezed", diffable: true },
-      { key: "glr", label: "G LR", diffable: true },
-      { key: "dlr", label: "D LR", diffable: true },
-      { key: "gpus", label: "GPUs", diffable: true },
+      { key: "curP", label: "Cur p", num: true },
+      { key: "gamma", label: "γ", diffable: true, num: true },
+      { key: "freezed", label: "Freezed", diffable: true, num: true },
+      { key: "glr", label: "G LR", diffable: true, num: true },
+      { key: "dlr", label: "D LR", diffable: true, num: true },
+      { key: "gpus", label: "GPUs", diffable: true, num: true },
       { key: "subset", label: "Subset", diffable: true },
-      { key: "dEvals", label: "D-Eval" },
-      { key: "age", label: "Updated" },
+      { key: "dEvals", label: "D-Eval", num: true },
+      { key: "age", label: "Updated", num: true },
     ];
 
     const rows = runs.map((r) => {
@@ -835,25 +1090,32 @@
     );
 
     wrap.innerHTML = `<table class="data-table">
-      <thead><tr>${cols.map((c) => `<th>${c.label}</th>`).join("")}</tr></thead>
+      <thead><tr>${cols.map((c) => `<th class="${c.num ? "num" : ""}">${c.label}</th>`).join("")}</tr></thead>
       <tbody>
         ${rows
           .map((row) => {
             const col = runColor(row._name);
-            return `<tr>${cols
+            return `<tr data-run="${esc(row._name)}">${cols
               .map((c) => {
                 if (c.key === "short") {
                   return `<td><span class="swatch" style="background:${col}"></span><strong>${row.short}</strong></td>`;
                 }
-                let cls = diffKeys.has(c.key) ? "diff" : "";
-                if (c.key === "bestFid" && parseFloat(row.bestFid) === bestOverallFid) cls += " good";
-                return `<td class="${cls.trim()}">${row[c.key]}</td>`;
+                const cls = [];
+                if (c.num) cls.push("num");
+                if (diffKeys.has(c.key)) cls.push("diff");
+                if (c.key === "bestFid" && parseFloat(row.bestFid) === bestOverallFid) cls.push("good");
+                return `<td class="${cls.join(" ")}">${row[c.key]}</td>`;
               })
               .join("")}</tr>`;
           })
           .join("")}
       </tbody>
     </table>`;
+
+    wrap.querySelectorAll("tbody tr[data-run]").forEach((tr) => {
+      tr.addEventListener("mouseenter", () => highlightRun(tr.dataset.run, true));
+      tr.addEventListener("mouseleave", () => highlightRun(tr.dataset.run, false));
+    });
   }
 
   function populateCustomMetricSelect() {
@@ -874,24 +1136,61 @@
     const series = [];
 
     if (spec.kind === "metric") {
+      let bestAll = null;
       for (const r of runs) {
-        const pts = emaSmooth(
-          (r.metrics[spec.metric] || []).filter((p) => p.kimg != null).map((p) => [p.kimg, p.value]),
-          state.smoothing,
-        );
-        if (!pts.length) continue;
+        const raw = (r.metrics[spec.metric] || []).filter((p) => p.kimg != null).map((p) => [p.kimg, p.value]);
+        if (!raw.length) continue;
+        for (const [k, v] of raw) {
+          if (!bestAll || v < bestAll.value) bestAll = { kimg: k, value: v, run: r.short };
+        }
+        const col = runColor(r.name);
+        const pts = emaSmooth(raw, state.smoothing);
+        if (state.smoothing > 0) {
+          series.push({
+            name: r.short,
+            raw: true,
+            type: "line",
+            data: raw,
+            silent: true,
+            symbol: "circle",
+            symbolSize: 4,
+            lineStyle: { width: 1.1, color: col, opacity: 0.24 },
+            itemStyle: { color: col, opacity: 0.28 },
+            tooltip: { show: false },
+          });
+        }
         series.push({
           name: r.short,
           type: "line",
           data: pts,
           symbol: "circle",
-          symbolSize: 7,
-          lineStyle: { width: 2.5, color: runColor(r.name) },
-          itemStyle: { color: runColor(r.name) },
-          emphasis: { focus: "series" },
+          symbolSize: state.smoothing > 0 ? 5 : 7,
+          lineStyle: { width: 2.6, color: col },
+          itemStyle: { color: col, borderColor: "#282828", borderWidth: 1.5 },
+          emphasis: { focus: "series", lineStyle: { width: 3.2 } },
         });
       }
-      return baseChartOption({ xName: "kimg", yLog, series });
+      if (bestAll && series.length) {
+        const firstMain = series.find((s) => !s.raw) || series[0];
+        firstMain.markLine = {
+          silent: true,
+          symbol: "none",
+          lineStyle: { color: "rgba(184, 187, 38, 0.45)", type: "dashed", width: 1 },
+          label: {
+            show: true,
+            position: "insideEndTop",
+            formatter: `best ${bestAll.value.toFixed(2)} (${bestAll.run})`,
+            color: "#b8bb26",
+            fontFamily: "ui-monospace, monospace",
+            fontSize: 10.5,
+            backgroundColor: "rgba(29, 32, 33, 0.78)",
+            padding: [2, 5],
+            borderRadius: 3,
+          },
+          data: [{ yAxis: bestAll.value }],
+        };
+      }
+      return baseChartOption({ id: spec.id, xName: "kimg", yLog, series, hero: !!spec.hero, yDigits: 2 });
     }
 
     const markLines = [];
@@ -923,64 +1222,117 @@
         series.push(s);
       });
     }
-    return baseChartOption({ xName: state.xAxis, yLog, series });
+    return baseChartOption({ id: spec.id, xName: state.xAxis, yLog, series });
+  }
+
+  function chartCardHtml(s) {
+    const isLog = state.logScale.has(s.id);
+    const zoomed = isChartZoomed(s.id);
+    const sizeCtrl = s.hero
+      ? `<div class="segmented segmented-sm" id="fidHeightGroup" title="FID chart height">
+          <button data-fh="m" class="${state.fidHeight === "m" ? "active" : ""}">M</button>
+          <button data-fh="l" class="${state.fidHeight === "l" ? "active" : ""}">L</button>
+          <button data-fh="xl" class="${state.fidHeight === "xl" ? "active" : ""}">XL</button>
+        </div>`
+      : "";
+    const boxCls = s.hero ? `chart-box hero-${state.fidHeight}` : "chart-box";
+    return `<div class="card" data-cid="${s.id}">
+      <div class="card-head">
+        <div class="card-title">
+          <span>${s.title}</span>
+          ${s.subtitle ? `<span class="card-subtitle">${s.subtitle}</span>` : ""}
+        </div>
+        <div class="card-actions">
+          ${sizeCtrl}
+          <button class="btn btn-sm ${isLog ? "btn-active" : ""}" data-log="${s.id}" title="Toggle log Y axis">LOG</button>
+          <button class="btn btn-sm btn-reset" data-reset-zoom="${s.id}" title="Reset X/Y zoom" ${zoomed ? "" : "disabled"}>↺</button>
+          <button class="btn btn-sm" data-expand="${s.id}" title="Expand chart">⤢</button>
+          ${s.custom ? `<button class="btn btn-sm" data-remove="${s.id}" title="Remove">✕</button>` : ""}
+        </div>
+      </div>
+      <div id="chart-${s.id}" class="${boxCls}"></div>
+    </div>`;
+  }
+
+  function bindChartCardActions(root) {
+    root.querySelectorAll("[data-log]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const cid = btn.dataset.log;
+        if (state.logScale.has(cid)) state.logScale.delete(cid);
+        else state.logScale.add(cid);
+        btn.classList.toggle("btn-active", state.logScale.has(cid));
+        renderScalars();
+      });
+    });
+    root.querySelectorAll("[data-reset-zoom]").forEach((btn) => {
+      btn.addEventListener("click", () => resetChartZoom(btn.dataset.resetZoom));
+    });
+    root.querySelectorAll("[data-expand]").forEach((btn) => {
+      btn.addEventListener("click", () => openChartModal(btn.dataset.expand));
+    });
+    root.querySelectorAll("[data-remove]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const cid = btn.dataset.remove;
+        state.customCharts = state.customCharts.filter((c) => c.id !== cid);
+        chartZooms.delete(cid);
+        if (charts.has(cid)) {
+          charts.get(cid).dispose();
+          charts.delete(cid);
+        }
+        renderScalars();
+      });
+    });
+    const fhGroup = root.querySelector("#fidHeightGroup");
+    if (fhGroup) {
+      fhGroup.querySelectorAll("button").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.fidHeight = btn.dataset.fh;
+          savePref("sg_fid_height", state.fidHeight);
+          fhGroup.querySelectorAll("button").forEach((b) => b.classList.toggle("active", b === btn));
+          const box = $("chart-fid");
+          if (box) {
+            box.className = `chart-box hero-${state.fidHeight}`;
+            const inst = charts.get("fid");
+            if (inst) inst.resize();
+          }
+        });
+      });
+    }
   }
 
   function renderScalars() {
     renderGlance();
     renderCompareTable();
     populateCustomMetricSelect();
-    const grid = $("scalarGrid");
-    const specs = [...DEFAULT_CHARTS, ...state.customCharts];
     const runs = selectedRuns();
 
-    // Rebuild DOM only if chart list changed
+    // Hero FID card
+    const heroWrap = $("fidHero");
+    if (!heroWrap.querySelector('[data-cid="fid"]')) {
+      heroWrap.innerHTML = chartCardHtml(FID_CHART);
+      bindChartCardActions(heroWrap);
+    }
+    const fidEl = $("chart-fid");
+    if (fidEl) {
+      const opt = buildScalarOption(FID_CHART, runs);
+      chartOptionsCache.set("fid", { title: FID_CHART.title, opt });
+      ensureChart("fid", fidEl, { trackZoom: true }).setOption(opt, true);
+      syncResetButton("fid");
+    }
+
+    // Diagnostics section
+    const diagBody = $("diagBody");
+    $("toggleDiagBtn").textContent = state.diagVisible ? "Hide" : `Show (${DIAG_CHARTS.length + state.customCharts.length})`;
+    diagBody.style.display = state.diagVisible ? "block" : "none";
+    if (!state.diagVisible) return;
+
+    const grid = $("scalarGrid");
+    const specs = [...DIAG_CHARTS, ...state.customCharts];
     const currentIds = [...grid.querySelectorAll(".card")].map((c) => c.dataset.cid).join(",");
     const nextIds = specs.map((s) => s.id).join(",");
     if (currentIds !== nextIds) {
-      grid.innerHTML = specs
-        .map((s) => {
-          const isLog = state.logScale.has(s.id);
-          return `<div class="card" data-cid="${s.id}">
-            <div class="card-head">
-              <div class="card-title">
-                <span>${s.title}</span>
-                ${s.subtitle ? `<span class="card-subtitle">${s.subtitle}</span>` : ""}
-              </div>
-              <div class="card-actions">
-                <button class="btn btn-sm ${isLog ? "btn-active" : ""}" data-log="${s.id}" title="Toggle log Y axis">LOG</button>
-                <button class="btn btn-sm" data-expand="${s.id}" title="Expand chart">⤢</button>
-                ${s.custom ? `<button class="btn btn-sm" data-remove="${s.id}" title="Remove">✕</button>` : ""}
-              </div>
-            </div>
-            <div id="chart-${s.id}" class="chart-box"></div>
-          </div>`;
-        })
-        .join("");
-
-      grid.querySelectorAll("[data-log]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const cid = btn.dataset.log;
-          if (state.logScale.has(cid)) state.logScale.delete(cid);
-          else state.logScale.add(cid);
-          btn.classList.toggle("btn-active", state.logScale.has(cid));
-          renderScalars();
-        });
-      });
-      grid.querySelectorAll("[data-expand]").forEach((btn) => {
-        btn.addEventListener("click", () => openChartModal(btn.dataset.expand));
-      });
-      grid.querySelectorAll("[data-remove]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const cid = btn.dataset.remove;
-          state.customCharts = state.customCharts.filter((c) => c.id !== cid);
-          if (charts.has(cid)) {
-            charts.get(cid).dispose();
-            charts.delete(cid);
-          }
-          renderScalars();
-        });
-      });
+      grid.innerHTML = specs.map(chartCardHtml).join("");
+      bindChartCardActions(grid);
     }
 
     for (const spec of specs) {
@@ -988,7 +1340,8 @@
       if (!el) continue;
       const opt = buildScalarOption(spec, runs);
       chartOptionsCache.set(spec.id, { title: spec.title, opt });
-      ensureChart(spec.id, el).setOption(opt, true);
+      ensureChart(spec.id, el, { trackZoom: true }).setOption(opt, true);
+      syncResetButton(spec.id);
     }
   }
 
@@ -1125,13 +1478,15 @@
         ? `Memorization Gap: D(train) − D(near_unseen) [${mode}]`
         : `Real Signs: E[sign(D)] [${mode}]`;
 
-    const optL = baseChartOption({ xName: "kimg", series: logitSeries });
-    const optR = baseChartOption({ xName: "kimg", series: rightSeries });
+    const optL = baseChartOption({ id: "dgap-logits", xName: "kimg", series: logitSeries });
+    const optR = baseChartOption({ id: "dgap-gap", xName: "kimg", series: rightSeries });
     chartOptionsCache.set("dgap-logits", { title: `D Logits [${mode}]`, opt: optL });
     chartOptionsCache.set("dgap-gap", { title: $("dgapRightTitle").textContent, opt: optR });
 
-    ensureChart("dgap-logits", $("chart-dgap-logits")).setOption(optL, true);
-    ensureChart("dgap-gap", $("chart-dgap-gap")).setOption(optR, true);
+    ensureChart("dgap-logits", $("chart-dgap-logits"), { trackZoom: true }).setOption(optL, true);
+    ensureChart("dgap-gap", $("chart-dgap-gap"), { trackZoom: true }).setOption(optR, true);
+    syncResetButton("dgap-logits");
+    syncResetButton("dgap-gap");
 
     const twrap = $("dgapTableWrap");
     if (!trows.length) {
@@ -2494,14 +2849,17 @@
     if (modalChart) modalChart.dispose();
     modalChart = echarts.init(body, null, { renderer: "canvas" });
     // Shallow copy keeps tooltip formatter functions (a JSON round-trip would drop them).
-    const opt = {
-      ...item.opt,
-      dataZoom: [
-        { type: "inside", xAxisIndex: 0, filterMode: "none" },
-        { type: "slider", xAxisIndex: 0, bottom: 8, height: 18, borderColor: "#504945", fillerColor: "rgba(131,165,152,0.22)" },
-      ],
-      grid: { ...(item.opt.grid || {}), bottom: 72 },
-    };
+    const isLineChart = Array.isArray(item.opt.dataZoom);
+    const opt = isLineChart
+      ? {
+          ...item.opt,
+          dataZoom: [
+            ...sliderZoomOptions(id, { hero: true }),
+            { type: "inside", xAxisIndex: 0, filterMode: "none" },
+          ],
+          grid: { ...(item.opt.grid || {}), left: 56, right: 42, bottom: 68 },
+        }
+      : { ...item.opt };
     modalChart.setOption(opt, true);
   }
 
@@ -2586,6 +2944,7 @@
     $("xAxisGroup").querySelectorAll("button").forEach((b) => {
       b.addEventListener("click", () => {
         state.xAxis = b.dataset.x;
+        chartZooms.clear();
         $("xAxisGroup").querySelectorAll("button").forEach((x) => x.classList.toggle("active", x === b));
         if (state.activeTab === "scalars") renderScalars();
       });
@@ -2603,8 +2962,15 @@
 
     $("toggleCompareBtn").addEventListener("click", () => {
       state.compareVisible = !state.compareVisible;
-      $("toggleCompareBtn").textContent = state.compareVisible ? "Hide" : "Show";
+      savePref("sg_compare_visible", state.compareVisible ? "1" : "0");
       renderCompareTable();
+    });
+
+    $("toggleDiagBtn").addEventListener("click", () => {
+      state.diagVisible = !state.diagVisible;
+      savePref("sg_diag_visible", state.diagVisible ? "1" : "0");
+      renderScalars();
+      if (state.diagVisible) setTimeout(resizeVisibleCharts, 30);
     });
 
     $("addCustomMetricBtn").addEventListener("click", () => {
@@ -2613,6 +2979,10 @@
       const id = `custom_${key.replace(/[^a-zA-Z0-9]/g, "_")}`;
       if (!state.customCharts.some((c) => c.id === id)) {
         state.customCharts.push({ id, title: key, kind: "series", custom: true, keys: [{ key, label: key, dash: "solid" }] });
+        if (!state.diagVisible) {
+          state.diagVisible = true;
+          savePref("sg_diag_visible", "1");
+        }
         renderScalars();
       }
     });
@@ -2635,6 +3005,9 @@
     $("runEvalBtn").addEventListener("click", triggerEval);
     document.querySelectorAll("#tab-dgap [data-expand], #tab-palette [data-expand]").forEach((btn) => {
       btn.addEventListener("click", () => openChartModal(btn.dataset.expand));
+    });
+    document.querySelectorAll("#tab-dgap [data-reset-zoom]").forEach((btn) => {
+      btn.addEventListener("click", () => resetChartZoom(btn.dataset.resetZoom));
     });
 
     // Images controls
