@@ -225,6 +225,60 @@ main {
   max-width: 1440px;
   margin: 0 auto;
 }
+main.webgl-off {
+  grid-template-columns: 1fr;
+  max-width: 960px;
+}
+main.webgl-off #livePreviewCol {
+  display: none;
+}
+.video-gallery {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+.video-item {
+  background: #12141a;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.video-item video {
+  display: block;
+  width: 100%;
+  aspect-ratio: 1;
+  background: #000;
+}
+.video-item .vmeta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.video-item .vmeta a {
+  color: var(--accent);
+  text-decoration: none;
+  font-weight: 600;
+}
+.video-item .vmeta a:hover { text-decoration: underline; }
+.header-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--panel2);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+}
+.header-toggle:hover { border-color: var(--accent); }
 @media (max-width: 920px) {
   main { grid-template-columns: 1fr; }
 }
@@ -459,6 +513,7 @@ details summary {
 <header>
   <h1>__TITLE__ <span style="color:var(--muted);font-weight:400;">— Offline Weights Lab</span></h1>
   <div class="meta">
+    <label class="header-toggle" title="Pause and hide the continuous 60 FPS WebGL canvas to save laptop GPU/battery"><input type="checkbox" id="chkLiveWebgl" checked /> Live WebGL preview</label>
     <span id="statusBadge" class="badge">Loading…</span>
     <span id="fpsBadge" class="badge">-- fps</span>
     <span id="sourceBadge" class="badge">Clean weights</span>
@@ -466,9 +521,9 @@ details summary {
 </header>
 <div id="errorBox"></div>
 
-<main>
+<main id="mainGrid">
   <!-- Left column: Live WebGL2 Canvas + Latent Controls -->
-  <div>
+  <div id="livePreviewCol">
     <div class="card">
       <div class="canvas-wrap">
         <canvas id="glCanvas" width="512" height="512"></canvas>
@@ -479,7 +534,6 @@ details summary {
         <button id="btnSnapSingle" style="margin-left:auto;">Save current PNG</button>
       </div>
       <div class="row"><label>Walk speed</label><input type="range" id="uWalkSpeed" min="-2" max="2" step="0.05" value="0.35" /><span class="val" id="vWalkSpeed">0.35</span></div>
-      <div class="row"><label>Truncation ψ</label><input type="range" id="uTruncation" min="0" max="1.2" step="0.02" value="__DEFAULT_PSI__" /><span class="val" id="vTruncation">__DEFAULT_PSI__</span></div>
       <details style="margin-top:6px;">
         <summary>Style mix &amp; PCA sliders</summary>
         <div class="row"><label>Drag speed</label><input type="range" id="uDragSpeed" min="0.5" max="8" step="0.1" value="3.0" /><span class="val" id="vDragSpeed">3.0</span></div>
@@ -493,7 +547,7 @@ details summary {
     </div>
   </div>
 
-  <!-- Right column: Glitch / Weights Input + Batch X Images + Lerp Y Seconds -->
+  <!-- Right column: Glitch / Weights Input + Batch Images + Latent Walk Video -->
   <div>
     <div class="card">
       <h2>1. Weights &amp; Glitch Lab <span style="font-weight:400;text-transform:none;">float24 header always protected</span></h2>
@@ -512,6 +566,11 @@ details summary {
         <label>Edit blend</label>
         <input type="range" id="blendSlider" min="0" max="1" step="0.01" value="1.0" />
         <span class="val" id="vBlend">100%</span>
+      </div>
+      <div class="row">
+        <label>Truncation ψ</label>
+        <input type="range" id="uTruncation" min="0" max="1.2" step="0.02" value="__DEFAULT_PSI__" />
+        <span class="val" id="vTruncation">__DEFAULT_PSI__</span>
       </div>
       <div class="row" style="grid-template-columns: 112px 1fr;">
         <label>Target band</label>
@@ -532,15 +591,15 @@ details summary {
     </div>
 
     <div class="card">
-      <h2>2. Generate X Images</h2>
+      <h2>2. Batch Images</h2>
       <div class="field-grid">
-        <label class="field"><span>Count (X)</span><input type="number" id="imgCount" min="1" max="256" value="16" /></label>
+        <label class="field"><span>Count</span><input type="number" id="imgCount" min="1" max="256" value="16" /></label>
         <label class="field"><span>Start seed</span><input type="number" id="imgStartSeed" min="0" max="__MAX_SEED__" value="0" /></label>
         <label class="field"><span>Size</span><select id="imgSize"><option value="256">256 × 256</option><option value="512" selected>512 × 512</option></select></label>
         <label class="field"><span>Mode</span><select id="imgMode"><option value="seq" selected>Sequential seeds</option><option value="random">Random blend</option></select></label>
       </div>
       <div class="btn-group">
-        <button id="btnGenImages" class="primary">Generate X Images</button>
+        <button id="btnGenImages" class="primary">Generate Images</button>
         <button id="btnRandSeeds">Shuffle start</button>
         <button id="btnDownloadZip" disabled>Download ZIP</button>
         <button id="btnDownloadSheet" disabled>Download Contact Sheet</button>
@@ -553,9 +612,9 @@ details summary {
     </div>
 
     <div class="card">
-      <h2>3. Generate Lerp Video (Y seconds)</h2>
+      <h2>3. Latent Walk Video</h2>
       <div class="field-grid">
-        <label class="field"><span>Length (Y sec)</span><input type="number" id="lerpSec" min="1" max="120" step="0.5" value="10" /></label>
+        <label class="field"><span>Duration (sec)</span><input type="number" id="lerpSec" min="1" max="120" step="0.5" value="10" /></label>
         <label class="field"><span>FPS</span><select id="lerpFps"><option value="24">24 fps</option><option value="30" selected>30 fps</option><option value="60">60 fps</option></select></label>
         <label class="field"><span>Keyframes</span><input type="number" id="lerpKeys" min="2" max="64" value="8" /></label>
         <label class="field"><span>Start seed</span><input type="number" id="lerpStartSeed" min="0" max="__MAX_SEED__" value="2" /></label>
@@ -564,16 +623,17 @@ details summary {
       <div class="toggle-row">
         <label><input type="checkbox" id="lerpLoop" checked /> Seamless loop</label>
         <label><input type="checkbox" id="lerpRandom" /> Randomize keyframes</label>
+        <label><input type="checkbox" id="lerpAutoDl" /> Auto-download when done</label>
       </div>
       <div class="btn-group">
-        <button id="btnGenLerp" class="primary">Render Lerp Video</button>
+        <button id="btnGenLerp" class="primary">Render Video</button>
         <button id="btnCancelLerp" class="danger" style="display:none;">Cancel</button>
-        <a id="lerpDownloadLink" style="display:none;align-self:center;color:var(--ok);font-weight:600;text-decoration:none;margin-left:6px;"></a>
       </div>
       <div class="progress-wrap" id="lerpProgWrap">
         <div class="progress-bar"><div class="progress-fill" id="lerpProgFill"></div></div>
         <div class="progress-text"><span id="lerpProgLabel"></span><span id="lerpProgPct"></span></div>
       </div>
+      <div class="video-gallery" id="videoGallery"></div>
     </div>
   </div>
 </main>
@@ -1367,7 +1427,7 @@ out vec4 shaderColor;
     canvas.toBlob((blob) => { if (blob) triggerDownload(blob, `${CONFIG.name}-snap.png`); }, 'image/png');
   });
 
-  // ---- Batch: Generate X Images ----
+  // ---- Batch: Render Images ----
   let busy = false;
   let lastZipFiles = [];
   let lastSheetBlob = null;
@@ -1479,7 +1539,7 @@ out vec4 shaderColor;
     triggerDownload(lastSheetBlob, `${CONFIG.name}-sheet-${lastZipFiles.length}.png`);
   });
 
-  // ---- Batch: Render Lerp Video (Y seconds) ----
+  // ---- Batch: Render Latent Walk Video ----
   let cancelLerp = false;
   $('btnCancelLerp').addEventListener('click', () => { cancelLerp = true; });
 
@@ -1494,7 +1554,6 @@ out vec4 shaderColor;
     $('btnGenImages').disabled = true;
     $('btnGenLerp').disabled = true;
     $('btnCancelLerp').style.display = 'inline-block';
-    $('lerpDownloadLink').style.display = 'none';
 
     const sec = Math.max(0.5, Math.min(120, parseFloat($('lerpSec').value) || 10));
     const fps = parseInt($('lerpFps').value, 10) || 30;
@@ -1503,6 +1562,7 @@ out vec4 shaderColor;
     const size = parseInt($('lerpSize').value, 10) || 512;
     const loop = $('lerpLoop').checked;
     const randomize = $('lerpRandom').checked;
+    const autoDl = $('lerpAutoDl').checked;
     const psi = uniformValues.uTruncation;
 
     const totalFrames = Math.max(2, Math.round(sec * fps));
@@ -1565,13 +1625,35 @@ out vec4 shaderColor;
 
       if (!cancelLerp && chunks.length) {
         const blob = new Blob(chunks, { type: pickedMime || 'video/webm' });
-        const fname = `${CONFIG.name}-lerp-${sec}s-${fps}fps.${pickedExt}`;
-        triggerDownload(blob, fname);
-        const dl = $('lerpDownloadLink');
-        dl.href = URL.createObjectURL(blob);
+        const qVal = Math.round(uniformValues.uQuality);
+        const tag = editedRgb ? `${editedLabel.replace(/\.[^.]+$/, '')}-${Math.round(Number($('blendSlider').value)*100)}pct` : (qVal < 100 ? `Q${qVal}` : 'clean');
+        const fname = `${CONFIG.name}-${tag}-${sec}s-${fps}fps.${pickedExt}`;
+        const url = URL.createObjectURL(blob);
+
+        // Show rendered video inline in the video gallery
+        const item = document.createElement('div');
+        item.className = 'video-item';
+        const vid = document.createElement('video');
+        vid.src = url;
+        vid.controls = true;
+        vid.loop = true;
+        vid.muted = true;
+        vid.autoplay = true;
+        vid.playsInline = true;
+        const meta = document.createElement('div');
+        meta.className = 'vmeta';
+        const lbl = document.createElement('span');
+        lbl.textContent = `${tag} · ${sec}s @ ${fps}fps (${(blob.size / 1e6).toFixed(2)} MB)`;
+        const dl = document.createElement('a');
+        dl.href = url;
         dl.download = fname;
-        dl.textContent = `Downloaded ${fname} (${(blob.size / 1e6).toFixed(2)} MB)`;
-        dl.style.display = 'inline';
+        dl.textContent = 'Download';
+        meta.append(lbl, dl);
+        item.append(vid, meta);
+        $('videoGallery').prepend(item);
+
+        if (autoDl) triggerDownload(blob, fname);
+        $('lerpProgLabel').textContent = `Done: ${fname} (${(blob.size / 1e6).toFixed(2)} MB)`;
       } else {
         $('lerpProgLabel').textContent = 'Cancelled';
       }
@@ -1587,6 +1669,26 @@ out vec4 shaderColor;
     }
   });
 
+  // ---- Live WebGL preview toggle (pause/hide continuous rendering to save laptop GPU) ----
+  let livePreview = true;
+  try {
+    const saved = localStorage.getItem('weights-lab-live-webgl');
+    if (saved === '0') livePreview = false;
+  } catch (e) {}
+  const chkLive = $('chkLiveWebgl');
+  chkLive.checked = livePreview;
+
+  function syncLiveToggle() {
+    livePreview = chkLive.checked;
+    try { localStorage.setItem('weights-lab-live-webgl', livePreview ? '1' : '0'); } catch (e) {}
+    $('mainGrid').classList.toggle('webgl-off', !livePreview);
+    if (!livePreview) {
+      $('fpsBadge').textContent = 'WebGL paused';
+    }
+  }
+  chkLive.addEventListener('change', syncLiveToggle);
+  syncLiveToggle();
+
   // ---- Start Interactive Loop ----
   applyWeightsMix();
   $('statusBadge').textContent = 'WebGL2 Ready';
@@ -1595,7 +1697,7 @@ out vec4 shaderColor;
   let lastMs = 0, fpsCount = 0, fpsWindow = 0;
   function loop(ms) {
     requestAnimationFrame(loop);
-    if (busy || document.hidden) { lastMs = ms; return; }
+    if (!livePreview || busy || document.hidden) { lastMs = ms; return; }
     iTimeDelta = lastMs ? Math.min(0.1, (ms - lastMs) / 1000) : 0;
     lastMs = ms;
     iTime += iTimeDelta;
