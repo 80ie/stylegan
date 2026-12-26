@@ -302,7 +302,13 @@ def main() -> None:
     ap.add_argument("--preview", default=None, help="Preview output PNG path (default: <output_stem>_preview.png)")
     ap.add_argument("--no-preview", action="store_true", help="Skip rendering the preview image")
     ap.add_argument("--seeds", nargs="+", type=int, default=DEFAULT_SEEDS, help="Seed indices for preview (default: 2 8 17 27)")
-    ap.add_argument("--psi", type=float, default=0.70, help="Truncation psi for preview (default: 0.70)")
+    ap.add_argument("--images", type=int, default=0, help="Generate X individual latent PNGs into <out_stem>_out/ (in addition to contact sheet)")
+    ap.add_argument("--lerp", type=float, default=0.0, help="Generate a Y-second seamless looping latent walk MP4 into <out_stem>_out/")
+    ap.add_argument("--lerp-fps", type=int, default=30, help="FPS for --lerp video (default: 30)")
+    ap.add_argument("--lerp-keys", type=int, default=8, help="Number of keyframe seeds in --lerp loop (default: 8)")
+    ap.add_argument("--out-size", type=int, default=512, help="Resolution for --images and --lerp outputs (default: 512)")
+    ap.add_argument("--start-seed", type=int, default=0, help="Starting seed index for --images / --lerp (default: 0)")
+    ap.add_argument("--psi", type=float, default=0.70, help="Truncation psi for preview / --images / --lerp (default: 0.70)")
     ap.add_argument("--preview-size", type=int, default=256, help="Tile size in px for preview (default: 256)")
     ap.add_argument("--guide", metavar="OUT_PNG", default=None, help="Write labeled visual band guide PNG and exit")
     args = ap.parse_args()
@@ -395,6 +401,63 @@ def main() -> None:
     if not args.no_preview:
         prev_path = args.preview or (os.path.splitext(out_path)[0] + "_preview.png")
         render_preview(res_bu, layout, args.seeds, args.psi, prev_path, size=args.preview_size)
+
+    if args.images > 0 or args.lerp > 0.0:
+        import torch
+        import render_bitrot as rb
+
+        torch.set_num_threads(min(20, os.cpu_count() or 8))
+        out_dir = os.path.splitext(out_path)[0] + "_out"
+        os.makedirs(out_dir, exist_ok=True)
+        renderer = rb.FastStyleGANRenderer(res_bu, layout)
+        num_seeds_avail = renderer.num_seeds
+
+        if args.images > 0:
+            t_img = time.time()
+            img_seeds = [(args.start_seed + i) % num_seeds_avail for i in range(args.images)]
+            vecs = renderer.seeds[img_seeds] * args.psi
+            imgs_all = []
+            for i in range(0, len(img_seeds), 32):
+                batch = renderer.forward_latents(vecs[i : i + 32], out_size=args.out_size)
+                for j, arr in enumerate(batch):
+                    s = img_seeds[i + j]
+                    Image.fromarray(arr).save(os.path.join(out_dir, f"seed{s:03d}.png"))
+                    imgs_all.append(arr)
+            # Also save a contact sheet
+            cols = min(len(imgs_all), int(np.ceil(np.sqrt(len(imgs_all)))))
+            rows = (len(imgs_all) + cols - 1) // cols
+            tile = min(256, args.out_size)
+            grid = Image.new("RGB", (cols * tile, rows * tile))
+            for idx, arr in enumerate(imgs_all):
+                im = Image.fromarray(arr)
+                if tile != args.out_size:
+                    im = im.resize((tile, tile), Image.BICUBIC)
+                grid.paste(im, ((idx % cols) * tile, (idx // cols) * tile))
+            grid.save(os.path.join(out_dir, "contact_sheet.png"))
+            print(f"Generated {len(imgs_all)} images ({args.out_size}px) + contact_sheet.png -> {out_dir}/ ({time.time() - t_img:.1f}s)")
+
+        if args.lerp > 0.0:
+            t_vid = time.time()
+            total_frames = max(2, int(round(args.lerp * args.lerp_fps)))
+            k_keys = max(2, min(args.lerp_keys, total_frames))
+            key_seeds = [(args.start_seed + i) % num_seeds_avail for i in range(k_keys)]
+            # Sample periodic Catmull-Rom at exact total_frames evenly spaced points over [0, k_keys)
+            keys = renderer.seeds[key_seeds] * args.psi
+            norms = torch.linalg.norm(keys, dim=-1, keepdim=True).clamp(min=1e-6)
+            walk_list = []
+            for f in range(total_frames):
+                pos = (f / float(total_frames)) * k_keys
+                i0 = int(pos) % k_keys
+                u = pos - int(pos)
+                u2, u3 = u * u, u * u * u
+                p0, p1, p2, p3 = keys[(i0 - 1) % k_keys], keys[i0], keys[(i0 + 1) % k_keys], keys[(i0 + 2) % k_keys]
+                raw = 0.5 * ((2 * p1) + (-p0 + p2) * u + (2 * p0 - 5 * p1 + 4 * p2 - p3) * u2 + (-p0 + 3 * p1 - 3 * p2 + p3) * u3)
+                tgt_n = (1.0 - u) * norms[i0] + u * norms[(i0 + 1) % k_keys]
+                walk_list.append(raw * (tgt_n / torch.linalg.norm(raw).clamp(min=1e-6)))
+            walk_vecs = torch.stack(walk_list, dim=0)
+            mp4_path = os.path.join(out_dir, f"lerp_{args.lerp:g}s.mp4")
+            rb.render_mp4(renderer, walk_vecs, mp4_path, fps=args.lerp_fps, size=args.out_size, batch_size=32)
+            print(f"Generated {args.lerp:g}s lerp ({total_frames} frames @ {args.lerp_fps}fps, {args.out_size}px, {os.path.getsize(mp4_path)/1e6:.2f} MB) -> {mp4_path} ({time.time() - t_vid:.1f}s)")
 
 
 if __name__ == "__main__":
